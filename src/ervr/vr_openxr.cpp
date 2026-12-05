@@ -24,6 +24,7 @@
 #include <cmath>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace ervr {
@@ -228,14 +229,32 @@ public:
 
         // The runtime syncs its compositor to the bound queue at every xrEndFrame. Our own queue (high priority, so
         // its small copies are not stuck behind the game's frame) carries nothing the headset has to wait for.
+        ID3D12Device* bindDevice = device;
+        if (metaRuntime_) {
+            // Meta's D3D11On12 setup needs ReShade's device and queue proxies as a pair.
+            // Recover the game's proxy from ReShade's D3D12Device private-data slot.
+            // The wrapped submit queue retains the proxy device for the session.
+            constexpr GUID reshadeDeviceId{0x2523aff4, 0x978b, 0x4939, {0xba, 0x16, 0x8e, 0xe8, 0x76, 0xa4, 0xcb, 0x2a}};
+            ID3D12Device* proxy = nullptr;
+            UINT size = sizeof(proxy);
+            if (FAILED(device->GetPrivateData(reshadeDeviceId, &size, &proxy)) ||
+                size != sizeof(proxy) || !proxy || proxy == device) {
+                static bool warned = false;
+                if (!warned) LOGE("[xr] Meta session requires the ReShade D3D12 device proxy");
+                warned = true;
+                return false;
+            }
+            bindDevice = proxy;
+        }
+
         ID3D12CommandQueue* bindQueue = queue;
-        if (ownSubmitQueue && !submitQueue_) {
+        if ((ownSubmitQueue || metaRuntime_) && !submitQueue_) {
             D3D12_COMMAND_QUEUE_DESC qd{};
             qd.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
-            qd.Priority = D3D12_COMMAND_QUEUE_PRIORITY_HIGH;
+            qd.Priority = metaRuntime_ ? D3D12_COMMAND_QUEUE_PRIORITY_NORMAL : D3D12_COMMAND_QUEUE_PRIORITY_HIGH;
             ID3D12CommandQueue* q = nullptr;
             ID3D12Fence* fe = nullptr;
-            if (SUCCEEDED(device->CreateCommandQueue(&qd, IID_PPV_ARGS(&q))) &&
+            if (SUCCEEDED(bindDevice->CreateCommandQueue(&qd, IID_PPV_ARGS(&q))) &&
                 SUCCEEDED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fe)))) {
                 q->SetName(L"ERVR XR submit");
                 submitQueue_ = q;
@@ -244,19 +263,28 @@ public:
             } else {
                 if (q) q->Release();
                 if (fe) fe->Release();
+                if (metaRuntime_) {
+                    static bool warned = false;
+                    if (!warned) LOGE("[xr] could not create the wrapped Meta submit queue and bridge fence");
+                    warned = true;
+                    return false;
+                }
                 LOGW("[xr] could not create a submit queue of our own - binding the game's queue");
             }
         }
         if (submitQueue_) bindQueue = submitQueue_;
         XrGraphicsBindingD3D12KHR bind{XR_TYPE_GRAPHICS_BINDING_D3D12_KHR};
-        bind.device = device;
+        bind.device = bindDevice;
         bind.queue = bindQueue;
         XrSessionCreateInfo sci{XR_TYPE_SESSION_CREATE_INFO};
         sci.next = &bind;
         sci.systemId = systemId_;
-        XRC(xrCreateSession(instance_, &sci, &session_), "xrCreateSession");
-        LOGI("[xr] session created on device %p queue %p%s", (void*)device, (void*)bindQueue,
+        const XrResult result = xrCreateSession(instance_, &sci, &session_);
+        if (XR_FAILED(result)) TeardownSession();
+        XRC(result, "xrCreateSession");
+        LOGI("[xr] session created on device %p queue %p%s", (void*)bindDevice, (void*)bindQueue,
              submitQueue_ ? " (our own submit queue: the runtime syncs to it, never to the game's queue)" : "");
+        if (metaRuntime_) LOGI("[xr] Meta session uses a ReShade-wrapped D3D12 device and submit queue");
 
         if (!CreateSpaces()) return false;
         if (!CreateActions()) return false;
@@ -895,9 +923,13 @@ private:
             return false;
         }
         XrInstanceProperties ip{XR_TYPE_INSTANCE_PROPERTIES};
-        if (XR_SUCCEEDED(xrGetInstanceProperties(instance_, &ip)))
+        metaRuntime_ = false;
+        if (XR_SUCCEEDED(xrGetInstanceProperties(instance_, &ip))) {
+            const std::string_view runtimeName(ip.runtimeName);
+            metaRuntime_ = runtimeName == "Oculus" || runtimeName == "Meta Quest";
             LOGI("[xr] runtime \"%s\" %u.%u.%u", ip.runtimeName,
                  XR_VERSION_MAJOR(ip.runtimeVersion), XR_VERSION_MINOR(ip.runtimeVersion), XR_VERSION_PATCH(ip.runtimeVersion));
+        }
         return true;
     }
 
@@ -1373,6 +1405,7 @@ private:
     ID3D12Fence* bridgeFence_ = nullptr;           // game queue -> submit queue, for layers not known finished
     uint64_t bridgeVal_ = 0;
     bool deferRelease_ = false;                    // SetDeferredRelease
+    bool metaRuntime_ = false;
     bool bound_ = false, sessionRunning_ = false, frameBegun_ = false, haveTimeConv_ = false;
     bool haveRefresh_ = false;   // XR_FB_display_refresh_rate enabled on the instance
     bool haveFrame_ = false;     // XR_VALVE_frame_controller_interaction enabled on the instance
