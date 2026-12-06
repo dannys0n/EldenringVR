@@ -41,7 +41,8 @@ struct Config {
     int   vrPairRateHz = 0;                // 0 = headset refresh / 2
     float vrCinemaDistance = 2.5f;         // m in front of the head
     float vrCinemaWidth = 4.0f;            // m; height follows the back buffer's aspect
-    bool  vrShowFpsOverlay = false;       // count fresh stereo submissions in a headset overlay
+    bool  vrShowFpsOverlay = false;       // publish desktop FPS data and the optional headset panel
+    bool  vrShowHeadsetFpsPanel = true;   // allocate and display the headset FPS panel
     bool  vrMirrorWindow = true;           // keep presenting to the monitor as well
     // Headset refresh rate requested through XR_FB_display_refresh_rate at session start.
     // 0 = keep the runtime's/streamer's rate; N = the supported rate nearest N. VDXR only

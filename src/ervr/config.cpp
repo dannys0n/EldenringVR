@@ -103,6 +103,7 @@ void Config::Load(const std::wstring& path) {
     vrCinemaDistance = GetF(ini, L"VR", L"CinemaDistance", vrCinemaDistance);
     vrCinemaWidth    = GetF(ini, L"VR", L"CinemaWidth", vrCinemaWidth);
     vrShowFpsOverlay = GetB(ini, L"VR", L"ShowFpsOverlay", vrShowFpsOverlay);
+    vrShowHeadsetFpsPanel = GetB(ini, L"VR", L"ShowHeadsetFpsPanel", true);
     vrMirrorWindow   = GetB(ini, L"VR", L"MirrorWindow", vrMirrorWindow);
     vrHeadsetRefreshHz = GetI(ini, L"VR", L"HeadsetRefreshHz", vrHeadsetRefreshHz);
     vrLimiterFollowsHeadset = GetB(ini, L"VR", L"LimiterFollowsHeadset", vrLimiterFollowsHeadset);

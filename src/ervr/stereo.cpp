@@ -1708,10 +1708,16 @@ void StereoFpsOverlayTick(double nowSeconds) {
         return;
     }
 
-    Pose placement;
-    placement.pos = {0.29f, -0.24f, -0.85f};
-    placement.valid = true;
-    OverlayPublishPose(OverlayHeadsetFps, true, placement, 0.27f, 0.126f);
+    const bool showHeadsetPanel = Cfg().vrShowHeadsetFpsPanel;
+    if (showHeadsetPanel) {
+        Pose placement;
+        placement.pos = {0.29f, -0.15f, -0.85f};
+        placement.valid = true;
+        OverlayPublishPose(OverlayHeadsetFps, true, placement, 0.27f, 0.126f);
+    } else if (lastLabel[0] != 0) {
+        OverlayPublishPose(OverlayHeadsetFps, false, {}, 0.f);
+        lastLabel[0] = 0;
+    }
 
     const double elapsed = nowSeconds - lastSample;
     if (lastSample > 0.0 && elapsed < 0.75) return;
@@ -1741,6 +1747,7 @@ void StereoFpsOverlayTick(double nowSeconds) {
         }
     }
 
+    if (!showHeadsetPanel) return;
     char asw[16] = "UNKNOWN";
     if (tempSize > 0 && tempSize < MAX_PATH) {
         const std::wstring sample = std::wstring(temp) + L"ERVR-ASW-" + std::to_wstring(GetCurrentProcessId()) + L".txt";
