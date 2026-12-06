@@ -32,8 +32,7 @@ struct Gpu {
     ID3D12Fence* fence = nullptr;
     HANDLE ev = nullptr;
     uint64_t fenceVal = 0;
-    // Two upload buffers per overlay: the copy of the previous frame may still be reading one while
-    // new content goes into the other. Every frame copies the current one into a fresh swapchain image.
+    // Two upload buffers per overlay so new pixels can be staged while a previous copy is in flight.
     struct Up { ID3D12Resource* buf = nullptr; uint8_t* map = nullptr; uint64_t fence = 0; };
     struct Ov {
         Up up[2];
@@ -91,7 +90,8 @@ bool EnsureGpu(ID3D12Device* dev) {
 bool EnsureUpload(int i, int w, int h) {
     Gpu::Ov& o = g_gpu.ov[i];
     if (o.w == w && o.h == h && o.up[0].buf && o.up[1].buf) return true;
-    for (auto& u : o.up) WaitFence(u.fence);
+    for (auto& u : o.up)
+        if (u.fence > g_gpu.fence->GetCompletedValue()) return false;
     ReleaseUpload(o);
     D3D12_HEAP_PROPERTIES hp{}; hp.Type = D3D12_HEAP_TYPE_UPLOAD;
     bool ok = true;
@@ -126,11 +126,11 @@ uint16_t Half(float f) {
 }
 
 // The CPU image (8-bit sRGB of premultiplied linear) into the upload buffer, in the swapchain's format.
-void Stage(int i, const std::vector<uint32_t>& img, DXGI_FORMAT fmt) {
+bool Stage(int i, const std::vector<uint32_t>& img, DXGI_FORMAT fmt) {
     Gpu::Ov& o = g_gpu.ov[i];
     const int next = o.cur < 0 ? 0 : (o.cur + 1) & 1;
     Gpu::Up& u = o.up[next];
-    WaitFence(u.fence);
+    if (u.fence > g_gpu.fence->GetCompletedValue()) return false;
     const int w = o.w;
     const UINT pitch = RowPitch(w);
     CanvasInit();
@@ -169,6 +169,7 @@ void Stage(int i, const std::vector<uint32_t>& img, DXGI_FORMAT fmt) {
     }
     o.cur = next;
     o.staged = fmt;
+    return true;
 }
 
 void Barrier(ID3D12GraphicsCommandList* l, ID3D12Resource* r, D3D12_RESOURCE_STATES a, D3D12_RESOURCE_STATES b) {
@@ -217,16 +218,25 @@ void OverlayLayersCompose(IVRBackend* vr, const Dx12Frame& f, VRSubmitLayer& lay
     }
     if (!any || !vr || !f.device || !f.queue) return;
     if (!EnsureGpu(f.device)) return;
+    bool dirty[OverlayCount]{};
     for (int i = 0; i < OverlayCount; ++i) {
         if (!want[i].on) continue;
-        if (!vr->EnsureOverlaySwapchain(i, (uint32_t)want[i].w, (uint32_t)want[i].h) || !EnsureUpload(i, want[i].w, want[i].h)) {
+        if (!vr->EnsureOverlaySwapchain(i, (uint32_t)want[i].w, (uint32_t)want[i].h)) {
             want[i].on = false;
             continue;
         }
+        const uint64_t shown = vr->OverlayImageVersion(i);
+        if (shown != IVRBackend::NoOverlayImage) {
+            auto& q = layer.overlays[i];
+            q.valid = true; q.pose = want[i].pose; q.widthM = want[i].widthM; q.heightM = want[i].heightM;
+        }
+        if (shown == want[i].version || !EnsureUpload(i, want[i].w, want[i].h)) continue;
         const DXGI_FORMAT fmt = vr->OverlayFormat(i);
         Gpu::Ov& o = g_gpu.ov[i];
-        if (o.cur >= 0 && o.version == want[i].version && o.staged == fmt) continue;
-        // New content is copied out under the lock and staged outside it: staging may wait on the GPU.
+        if (o.cur >= 0 && o.version == want[i].version && o.staged == fmt) {
+            dirty[i] = true;
+            continue;
+        }
         std::vector<uint32_t> img;
         uint32_t version = 0;
         {
@@ -234,16 +244,20 @@ void OverlayLayersCompose(IVRBackend* vr, const Dx12Frame& f, VRSubmitLayer& lay
             const Published& p = g_pub[i];
             if (p.w == want[i].w && p.h == want[i].h && p.img.size() == (size_t)p.w * p.h) { img = p.img; version = p.version; }
         }
-        if (!img.empty()) { Stage(i, img, fmt); o.version = version; }
+        if (!img.empty() && Stage(i, img, fmt)) {
+            o.version = version;
+            dirty[i] = true;
+        }
     }
+    // Present the previous overlay while the GPU owns the upload allocator or the runtime owns its images.
+    const int slot = g_gpu.ring;
+    if (g_gpu.allocFence[slot] > g_gpu.fence->GetCompletedValue()) return;
     ID3D12Resource* img[OverlayCount] = {};
     bool anyImg = false;
     for (int i = 0; i < OverlayCount; ++i)
-        if (want[i].on && g_gpu.ov[i].cur >= 0 && (img[i] = vr->AcquireOverlayImage(i)) != nullptr) anyImg = true;
+        if (dirty[i] && (img[i] = vr->AcquireOverlayImage(i)) != nullptr) anyImg = true;
     if (!anyImg) return;
-    const int slot = g_gpu.ring;
     g_gpu.ring = (g_gpu.ring + 1) % 3;
-    WaitFence(g_gpu.allocFence[slot]);
     bool recorded = false;
     if (SUCCEEDED(g_gpu.alloc[slot]->Reset()) && SUCCEEDED(g_gpu.list->Reset(g_gpu.alloc[slot], nullptr))) {
         ID3D12GraphicsCommandList* l = g_gpu.list;
@@ -273,12 +287,11 @@ void OverlayLayersCompose(IVRBackend* vr, const Dx12Frame& f, VRSubmitLayer& lay
             recorded = true;
         }
     }
-    for (int i = 0; i < OverlayCount; ++i) if (img[i]) vr->ReleaseOverlayImage(i);
-    if (!recorded) return;
     for (int i = 0; i < OverlayCount; ++i) {
         if (!img[i]) continue;
+        vr->ReleaseOverlayImage(i, recorded ? g_gpu.ov[i].version : IVRBackend::NoOverlayImage);
         VROverlayQuad& q = layer.overlays[i];
-        q.valid = true; q.pose = want[i].pose; q.widthM = want[i].widthM; q.heightM = want[i].heightM;
+        q.valid = recorded; q.pose = want[i].pose; q.widthM = want[i].widthM; q.heightM = want[i].heightM;
     }
 }
 

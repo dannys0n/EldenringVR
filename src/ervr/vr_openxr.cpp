@@ -140,6 +140,9 @@ struct Swap {
     uint32_t w = 0, h = 0;
     int64_t  format = 0;
     uint32_t acquired = UINT32_MAX;
+    bool writable = false;
+    uint64_t overlayVersion = IVRBackend::NoOverlayImage;
+    bool hudContentValid = false;
     bool     releasePending = false;   // released while releases are deferred: still acquired until the flush
     // An image has been released since the swapchain was (re)created. A layer naming a swapchain with none fails
     // the whole xrEndFrame; with deferred releases a rebuilt swapchain can sit a frame or two without one.
@@ -149,6 +152,9 @@ struct Swap {
         if (handle != XR_NULL_HANDLE) xrDestroySwapchain(handle);
         handle = XR_NULL_HANDLE; images.clear(); acquired = UINT32_MAX; w = h = 0;
         releasePending = false;
+        writable = false;
+        overlayVersion = IVRBackend::NoOverlayImage;
+        hudContentValid = false;
         everReleased = false;
     }
     bool Showable() const { return handle != XR_NULL_HANDLE && everReleased; }
@@ -196,13 +202,14 @@ public:
         const uint64_t now = GetTickCount64();
         if (now - lastAttach_ < 2000) return false;
         lastAttach_ = now;
-        if (!CreateInstance()) return false;
+        if (instance_ == XR_NULL_HANDLE && !CreateInstance()) return false;
         if (!GetSystem()) return false;
         return true;
     }
     bool IsReady() const override { return instance_ != XR_NULL_HANDLE && systemId_ != XR_NULL_SYSTEM_ID; }
 
     void Detach() override {
+        std::lock_guard<std::mutex> frame(frameSubmitMutex_);
         std::lock_guard<std::recursive_mutex> g(g_mtx);
         TeardownSession();
         if (instance_ != XR_NULL_HANDLE) { xrDestroyInstance(instance_); instance_ = XR_NULL_HANDLE; }
@@ -294,8 +301,10 @@ public:
     }
     bool GraphicsBound() const override { return bound_; }
     bool HasOwnSubmitQueue() const override { return submitQueue_ != nullptr; }
+    bool CanOverlapDeferredSubmit() const override { return steamRuntime_; }
 
     void UnbindGraphics(ID3D12Device* device) override {
+        std::lock_guard<std::mutex> frame(frameSubmitMutex_);
         std::lock_guard<std::recursive_mutex> g(g_mtx);
         if (!bound_ || device != device_) return;
         LOGI("[xr] the game is destroying the D3D12 device the session is bound to - ending the session first");
@@ -329,6 +338,7 @@ public:
             const uint32_t dh = eyes_[0].h > h ? eyes_[0].h - h : h - eyes_[0].h;
             if (dw * 32 < eyes_[0].w && dh * 32 < eyes_[0].h) return true;
         }
+        if (endFrameInFlight_) return false;
         for (auto& e : eyes_) e.Destroy();
         if (eyeFormat_ == 0)
             eyeFormat_ = PickFormat({DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, DXGI_FORMAT_B8G8R8A8_UNORM_SRGB,
@@ -345,6 +355,7 @@ public:
         std::lock_guard<std::recursive_mutex> g(g_mtx);
         if (!bound_ || w == 0 || h == 0) return false;
         if (quad_.handle != XR_NULL_HANDLE && quad_.w == w && quad_.h == h) return true;
+        if (endFrameInFlight_) return false;
         quad_.Destroy();
         // Deliberately NOT "whatever is copy-compatible with the back buffer". A raw copy
         // preserves the bits, and the game's bits are gamma encoded while OpenXR reads a
@@ -363,6 +374,7 @@ public:
         std::lock_guard<std::recursive_mutex> g(g_mtx);
         if (!bound_ || w == 0 || h == 0) return false;
         if (hud_.handle != XR_NULL_HANDLE && hud_.w == w && hud_.h == h) return true;
+        if (endFrameInFlight_) return false;
         hud_.Destroy();
         // Unlike every other swapchain here, this one's ALPHA is the payload: the layer is
         // blended over the world, so a format whose alpha the runtime would ignore (or
@@ -382,6 +394,7 @@ public:
         if (!bound_ || which < 0 || which >= OverlayCount || w == 0 || h == 0) return false;
         Swap& s = overlays_[which];
         if (s.handle != XR_NULL_HANDLE && s.w == w && s.h == h) return true;
+        if (endFrameInFlight_) return false;
         s.Destroy();
         // Alpha-blended like the HUD. The image is composed on the CPU in 8-bit sRGB, so those
         // formats take a straight copy; the others are converted on upload.
@@ -429,6 +442,7 @@ public:
         out.waitMs = (float)((double)(w1.QuadPart - w0.QuadPart) * 1000.0 / (double)qf.QuadPart);
         out.displayPeriodNs = fs.predictedDisplayPeriod;
 
+        std::lock_guard<std::mutex> frame(frameSubmitMutex_);
         std::lock_guard<std::recursive_mutex> g(g_mtx);
         XrFrameBeginInfo bi{XR_TYPE_FRAME_BEGIN_INFO};
         const double b0 = QpcMs();
@@ -455,36 +469,50 @@ public:
         return LocateIn(viewSpace_, displayTimeNs, out);
     }
 
-    ID3D12Resource* AcquireEyeImage(VREye eye) override { return AcquireFrom(eyes_[eye]); }
+    ID3D12Resource* AcquireEyeImage(VREye eye) override {
+        return AcquireFrom(eyes_[eye]);
+    }
     void ReleaseEyeImage(VREye eye) override { ReleaseTo(eyes_[eye]); }
     ID3D12Resource* AcquireQuadImage() override { return AcquireFrom(quad_); }
     void ReleaseQuadImage() override { ReleaseTo(quad_); }
-    ID3D12Resource* AcquireHudImage() override { return AcquireFrom(hud_); }
-    void ReleaseHudImage() override { ReleaseTo(hud_); }
-    ID3D12Resource* AcquireOverlayImage(int which) override {
-        return which >= 0 && which < OverlayCount ? AcquireFrom(overlays_[which]) : nullptr;
+    ID3D12Resource* AcquireHudImage() override {
+        // Keep the last released HUD texture while SteamVR owns the next one.
+        return AcquireFrom(hud_, steamRuntime_ ? 0 : 100000000);
     }
-    void ReleaseOverlayImage(int which) override { if (which >= 0 && which < OverlayCount) ReleaseTo(overlays_[which]); }
+    void ReleaseHudImage(bool contentValid) override {
+        std::lock_guard<std::recursive_mutex> g(g_mtx);
+        hud_.hudContentValid = contentValid;
+        ReleaseTo(hud_);
+    }
+    ID3D12Resource* AcquireOverlayImage(int which) override {
+        return which >= 0 && which < OverlayCount ? AcquireFrom(overlays_[which], 0) : nullptr;
+    }
+    uint64_t OverlayImageVersion(int which) const override {
+        std::lock_guard<std::recursive_mutex> g(g_mtx);
+        return which >= 0 && which < OverlayCount ? overlays_[which].overlayVersion : NoOverlayImage;
+    }
+    void ReleaseOverlayImage(int which, uint64_t version) override {
+        std::lock_guard<std::recursive_mutex> g(g_mtx);
+        if (which < 0 || which >= OverlayCount || !overlays_[which].writable) return;
+        overlays_[which].overlayVersion = version;
+        ReleaseTo(overlays_[which]);
+    }
 
     void SetDeferredRelease(bool on) override {
+        std::lock_guard<std::mutex> frame(frameSubmitMutex_);
         std::lock_guard<std::recursive_mutex> g(g_mtx);
         deferRelease_ = on;
         if (!on) FlushDeferredReleases();
     }
-    void FlushDeferredReleases() override {
+    bool FlushDeferredReleases() override {
         std::lock_guard<std::recursive_mutex> g(g_mtx);
-        auto flush = [](Swap& s) {
-            if (!s.releasePending) return;
-            s.releasePending = false;
-            if (s.handle == XR_NULL_HANDLE || s.acquired == UINT32_MAX) return;
-            XrSwapchainImageReleaseInfo ri{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
-            if (XR_SUCCEEDED(xrReleaseSwapchainImage(s.handle, &ri))) s.everReleased = true;
-            s.acquired = UINT32_MAX;
-        };
-        for (auto& e : eyes_) flush(e);
-        flush(quad_);
-        flush(hud_);
-        for (auto& o : overlays_) flush(o);
+        if (endFrameInFlight_) return false;
+        bool eyesReleased = true;
+        for (auto& e : eyes_) eyesReleased = ReleasePending(e) && eyesReleased;
+        ReleasePending(quad_);
+        ReleasePending(hud_);
+        for (auto& o : overlays_) ReleasePending(o);
+        return eyesReleased && !quad_.releasePending;
     }
 
     // Places a quad layer in space.
@@ -557,7 +585,8 @@ public:
     }
 
     bool EndFrame(const VRSubmitLayer& layer) override {
-        std::lock_guard<std::recursive_mutex> g(g_mtx);
+        std::lock_guard<std::mutex> frame(frameSubmitMutex_);
+        std::unique_lock<std::recursive_mutex> g(g_mtx);
         if (!bound_ || !frameBegun_) return false;
         frameBegun_ = false;
 
@@ -568,8 +597,11 @@ public:
         XrCompositionLayerQuad overlayQuad[OverlayCount]{};
         const XrCompositionLayerBaseHeader* layers[3 + OverlayCount]{};
         uint32_t count = 0;
+        if (!deferRelease_) FlushDeferredReleases();
 
-        if (layer.projectionValid && eyes_[0].Showable() && eyes_[1].Showable()) {
+        const bool projectionReady = eyes_[0].Showable() && eyes_[1].Showable() &&
+            (deferRelease_ || (!eyes_[0].releasePending && !eyes_[1].releasePending));
+        if (layer.projectionValid && projectionReady) {
             for (int i = 0; i < 2; ++i) {
                 pv[i] = {XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW};
                 pv[i].pose = FromPose(layer.views[i].pose);
@@ -597,7 +629,7 @@ public:
                       41.f, 0.5f, 0.f, 0.f, 0.f, false);
             layers[count++] = (const XrCompositionLayerBaseHeader*)&quad;
         }
-        if (layer.hudValid && hud_.Showable()) {
+        if (layer.hudValid && hud_.Showable() && hud_.hudContentValid) {
             const float aspect = hud_.h ? (float)hud_.w / (float)hud_.h : 1.f;
             hudQuad.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
             hudQuad.subImage.swapchain = hud_.handle;
@@ -618,7 +650,8 @@ public:
         // The overlays carry their own stage-space pose: they belong to the hands, not the view.
         for (int i = 0; i < OverlayCount; ++i) {
             const VROverlayQuad& o = layer.overlays[i];
-            if (!o.valid || !overlays_[i].Showable() || o.widthM <= 0.f || o.heightM <= 0.f) continue;
+            if (!o.valid || !overlays_[i].Showable() || overlays_[i].overlayVersion == NoOverlayImage ||
+                o.widthM <= 0.f || o.heightM <= 0.f) continue;
             if (maxLayers_ && count >= maxLayers_) break;   // over the runtime's limit xrEndFrame would refuse the whole frame
             XrCompositionLayerQuad& q = overlayQuad[i];
             q = {XR_TYPE_COMPOSITION_LAYER_QUAD};
@@ -647,9 +680,21 @@ public:
         ei.environmentBlendMode = XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
         ei.layerCount = count;
         ei.layers = count ? layers : nullptr;
+        // SteamVR can spend a refresh interval here. The next game frame can acquire
+        // images in parallel while deferred release keeps the submitted pair pinned.
+        const XrSession session = session_;
+        const bool overlapAcquires = steamRuntime_ && deferRelease_;
+        if (overlapAcquires) {
+            endFrameInFlight_ = true;
+            g.unlock();
+        }
         const double e0 = QpcMs();
-        XrResult r = xrEndFrame(session_, &ei);
+        const XrResult r = xrEndFrame(session, &ei);
         const double e1 = QpcMs();
+        if (overlapAcquires) {
+            g.lock();
+            endFrameInFlight_ = false;
+        }
         g_clkEnd.Add(e1 - e0);
         static double s_clkLog = 0;
         if (e1 - s_clkLog > 5000.0) {
@@ -671,7 +716,7 @@ public:
             if (s_last != r) { s_last = r; LOGW("[xr] xrEndFrame: %s", XrStr(r)); }
             return false;
         }
-        return true;
+        return !layer.projectionValid || projectionReady;
     }
 
     // ---- pose/input plane (worker thread) ----
@@ -711,6 +756,7 @@ public:
             in.controllerConnected[h] = tr.hand[h].valid || in.indexTrigger[h] > 0.01f ||
                                         in.handTrigger[h] > 0.01f || std::fabs(v.x) > 0.01f || std::fabs(v.y) > 0.01f;
         }
+
         ReadButton(actions_.btnA, VRB_A, in);
         ReadButton(actions_.btnB, VRB_B, in);
         ReadButton(actions_.btnX, VRB_X, in);
@@ -922,10 +968,11 @@ private:
             return false;
         }
         XrInstanceProperties ip{XR_TYPE_INSTANCE_PROPERTIES};
-        metaRuntime_ = false;
+        metaRuntime_ = steamRuntime_ = false;
         if (XR_SUCCEEDED(xrGetInstanceProperties(instance_, &ip))) {
             const std::string_view runtimeName(ip.runtimeName);
             metaRuntime_ = runtimeName == "Oculus" || runtimeName == "Meta Quest";
+            steamRuntime_ = runtimeName == "SteamVR/OpenXR";
             LOGI("[xr] runtime \"%s\" %u.%u.%u", ip.runtimeName,
                  XR_VERSION_MAJOR(ip.runtimeVersion), XR_VERSION_MINOR(ip.runtimeVersion), XR_VERSION_PATCH(ip.runtimeVersion));
         }
@@ -1184,33 +1231,56 @@ private:
         return true;
     }
 
-    ID3D12Resource* AcquireFrom(Swap& s) {
+    ID3D12Resource* AcquireFrom(Swap& s, XrDuration timeout = 100000000) {
         std::lock_guard<std::recursive_mutex> g(g_mtx);
-        if (s.handle == XR_NULL_HANDLE || s.acquired != UINT32_MAX) return nullptr;
-        uint32_t idx = 0;
-        XrSwapchainImageAcquireInfo ai{XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO};
+        if (s.handle == XR_NULL_HANDLE) return nullptr;
+        if (s.releasePending && (deferRelease_ || !ReleasePending(s))) return nullptr;
+        if (s.writable) return nullptr;
         const double a0 = QpcMs();
-        if (XR_FAILED(xrAcquireSwapchainImage(s.handle, &ai, &idx))) return nullptr;
+        if (s.acquired == UINT32_MAX) {
+            uint32_t idx = 0;
+            XrSwapchainImageAcquireInfo ai{XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO};
+            const XrResult result = xrAcquireSwapchainImage(s.handle, &ai, &idx);
+            if (XR_FAILED(result)) return nullptr;
+            s.acquired = idx;
+        }
         XrSwapchainImageWaitInfo wi{XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO};
-        wi.timeout = 100000000;   // 100 ms; never block the render thread indefinitely
+        wi.timeout = timeout;
         const XrResult wr = xrWaitSwapchainImage(s.handle, &wi);
-        g_clkImage.Add(QpcMs() - a0);
-        if (XR_FAILED(wr)) {
-            XrSwapchainImageReleaseInfo ri{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
-            xrReleaseSwapchainImage(s.handle, &ri);
+        const double waitEnd = QpcMs();
+        g_clkImage.Add(waitEnd - a0);
+        // A timeout keeps the image acquired but unwritable. The next attempt waits on the same index.
+        if (wr == XR_TIMEOUT_EXPIRED) return nullptr;
+        if (wr != XR_SUCCESS) {
+            static XrResult lastError = XR_SUCCESS;
+            if (lastError != wr) LOGW("[xr] swapchain image wait: %s", XrStr(wr));
+            lastError = wr;
             return nullptr;
         }
-        s.acquired = idx;
-        return s.images[idx].texture;
+        s.writable = true;
+        return s.images[s.acquired].texture;
     }
     void ReleaseTo(Swap& s) {
         std::lock_guard<std::recursive_mutex> g(g_mtx);
-        if (s.handle == XR_NULL_HANDLE || s.acquired == UINT32_MAX) return;
-        if (deferRelease_) { s.releasePending = true; return; }
+        if (!s.writable) return;
+        s.releasePending = true;
+        if (!deferRelease_) ReleasePending(s);
+    }
+    bool ReleasePending(Swap& s) {
+        if (!s.releasePending) return true;
         XrSwapchainImageReleaseInfo ri{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
-        if (XR_SUCCEEDED(xrReleaseSwapchainImage(s.handle, &ri))) s.everReleased = true;
+        const XrResult result = xrReleaseSwapchainImage(s.handle, &ri);
+        if (XR_FAILED(result)) {
+            static XrResult lastError = XR_SUCCESS;
+            if (lastError != result) LOGW("[xr] swapchain image release: %s", XrStr(result));
+            lastError = result;
+            return false;
+        }
+        s.everReleased = true;
         s.acquired = UINT32_MAX;
+        s.writable = false;
         s.releasePending = false;
+        return true;
     }
 
     XrTime SampleTime() {
@@ -1269,6 +1339,7 @@ private:
     }
 
     void PumpEvents() {
+        std::lock_guard<std::mutex> frame(frameSubmitMutex_);
         std::lock_guard<std::recursive_mutex> g(g_mtx);
         for (;;) {
             XrEventDataBuffer ev{XR_TYPE_EVENT_DATA_BUFFER};
@@ -1407,6 +1478,10 @@ private:
     uint64_t bridgeVal_ = 0;
     bool deferRelease_ = false;                    // SetDeferredRelease
     bool metaRuntime_ = false;
+    bool steamRuntime_ = false;
+    // Serializes frame submission with session lifecycle. Take it before g_mtx.
+    std::mutex frameSubmitMutex_;
+    bool endFrameInFlight_ = false;  // protected by g_mtx
     bool bound_ = false, sessionRunning_ = false, frameBegun_ = false, haveTimeConv_ = false;
     bool haveRefresh_ = false;   // XR_FB_display_refresh_rate enabled on the instance
     bool haveFrame_ = false;     // XR_VALVE_frame_controller_interaction enabled on the instance

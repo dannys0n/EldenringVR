@@ -146,6 +146,7 @@ public:
     virtual bool BindGraphics(ID3D12Device* device, ID3D12CommandQueue* queue, bool ownSubmitQueue = false) = 0;
     virtual bool GraphicsBound() const = 0;
     virtual bool HasOwnSubmitQueue() const { return false; }
+    virtual bool CanOverlapDeferredSubmit() const { return false; }
     // The game is about to destroy this D3D12 device. A session bound to it must end now,
     // while the device and its queue still exist; BindGraphics re-creates it on the next one.
     virtual void UnbindGraphics(ID3D12Device* device) { (void)device; }
@@ -189,15 +190,17 @@ public:
     virtual ID3D12Resource* AcquireQuadImage() = 0;
     virtual void ReleaseQuadImage() = 0;
     virtual ID3D12Resource* AcquireHudImage() = 0;
-    virtual void ReleaseHudImage() = 0;
+    virtual void ReleaseHudImage(bool contentValid) = 0;
     virtual ID3D12Resource* AcquireOverlayImage(int which) = 0;
-    virtual void ReleaseOverlayImage(int which) = 0;
+    static constexpr uint64_t NoOverlayImage = UINT64_MAX;
+    virtual uint64_t OverlayImageVersion(int which) const = 0;
+    virtual void ReleaseOverlayImage(int which, uint64_t version) = 0;
     // While on, Release*Image keeps the image acquired and queues the release; FlushDeferredReleases performs
     // them. A producer whose images are written on a queue the session is not bound to releases them only once
     // its own fence says they are finished - a released image is what the next xrEndFrame shows. An image
     // still held makes the next Acquire* of that swapchain fail rather than break the runtime's call order.
     virtual void SetDeferredRelease(bool on) { (void)on; }
-    virtual void FlushDeferredReleases() {}
+    virtual bool FlushDeferredReleases() { return true; }
     virtual bool EndFrame(const VRSubmitLayer& layer) = 0;
 
     // -- pose/input plane (worker thread; unchanged, consumers untouched) --

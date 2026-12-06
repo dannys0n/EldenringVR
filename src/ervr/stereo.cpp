@@ -8,12 +8,16 @@
 #include "replay_stereo.h"
 #include "vr_backend.h"
 #include "overlay_layers.h"
+#include <cstdio>
+#include <string>
 #include "config.h"
 #include "log.h"
 #include <windows.h>
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <chrono>
+#include <condition_variable>
 #include <mutex>
 #include <thread>
 
@@ -416,7 +420,10 @@ bool PopReportForEye(int eye, StereoEyeReport& rep) {
 // eye blit below takes the lock for the one step that can rebuild a swapchain the XR thread's
 // xrEndFrame may be referencing.
 struct AsyncSubmitState {
-    std::mutex  mtx;          // the published layer, every swapchain release/rebuild, vs xrEndFrame
+    std::mutex  mtx;          // the published layer and promotion to runtime-visible images
+    std::condition_variable submitDone;
+    bool submitting = false;  // a deferred submit is using the last released images
+    bool promotionBlocked = false;  // at least one release failed; the old pair may have been partly replaced
     VRSubmitLayer layer;      // the newest finished content (a stereo pair, or the flat quad)
     bool        have = false;
     std::atomic<uint64_t> seq{0};
@@ -506,16 +513,17 @@ bool BlitEyeFromReport(IVRBackend* vr, const Dx12Frame& f, const BlitParams& bpB
     }
 
     bool ok = false;
-    if (ID3D12Resource* dst = vr->AcquireEyeImage((VREye)e)) {
+    ID3D12Resource* dst = vr->AcquireEyeImage((VREye)e);
+    if (dst) {
         const D3D12_RESOURCE_DESC dd = dst->GetDesc();
         const Crop px = SnapCropToPixels(cr, ft, f.width, f.height, (uint32_t)dd.Width, dd.Height, ss);
         BlitParams ep = bpBase;
         ep.uvScaleX = px.su; ep.uvOffsetX = px.ou;
         ep.uvScaleY = px.sv; ep.uvOffsetY = px.ov;
         ep.dstFormat = vr->EyeFormat();
-        if (!g_blit.Copy(f.queue, f.backBuffer, D3D12_RESOURCE_STATE_PRESENT,
-                         dst, D3D12_RESOURCE_STATE_RENDER_TARGET, ep))
-            g_blitFails.fetch_add(1, std::memory_order_relaxed);
+        const bool copied = g_blit.Copy(f.queue, f.backBuffer, D3D12_RESOURCE_STATE_PRESENT,
+                                        dst, D3D12_RESOURCE_STATE_RENDER_TARGET, ep);
+        if (!copied) g_blitFails.fetch_add(1, std::memory_order_relaxed);
         else {
             g_submit[e].pose.pos = rep.headPos + rep.headRot.Rotate(want.pose.pos);
             g_submit[e].pose.rot = (rep.headRot * want.pose.rot).Normalized();
@@ -628,22 +636,20 @@ void ComposeHud(IVRBackend* vr, const Dx12Frame& f, VRSubmitLayer& layer) {
     if (!HudTakeFrame(hf)) return;                     // HUD off, or this pass drew no UI
     if (!vr->EnsureHudSwapchain(hf.width, hf.height)) return;
     ID3D12Resource* dst = vr->AcquireHudImage();
-    if (!dst) { g_blitFails.fetch_add(1, std::memory_order_relaxed); return; }
-    BlitParams bp;
-    bp.dstFormat = vr->HudFormat();
-    // The capture target is ours and SRV-able, so it is sampled where it lies - no staging
-    // copy, and the staging ring stays keyed to the back buffer for the eye blits.
-    bp.srcIsShaderResource = true;
-    bp.linearizeSrc = Cfg().vrColorFix == "none"
-                          ? false
-                          : (Cfg().vrColorFix == "srgb" || Dx12Blitter::StorageIsGammaEncoded(hf.format));
-    bp.alphaMode = HudAlphaMode(hf);
-    bp.src2 = hf.texOverWhite;
-    bp.alphaScale = Clamp(Cfg().hudOpacity, 0.f, 1.f);
-    const bool ok = g_blit.Copy(f.queue, hf.tex, D3D12_RESOURCE_STATE_RENDER_TARGET,
-                                dst, D3D12_RESOURCE_STATE_RENDER_TARGET, bp);
-    vr->ReleaseHudImage();
-    if (!ok) { g_blitFails.fetch_add(1, std::memory_order_relaxed); return; }
+    if (dst) {
+        BlitParams bp;
+        bp.dstFormat = vr->HudFormat();
+        bp.srcIsShaderResource = true;
+        bp.linearizeSrc = Cfg().vrColorFix != "none" &&
+                          (Cfg().vrColorFix == "srgb" || Dx12Blitter::StorageIsGammaEncoded(hf.format));
+        bp.alphaMode = HudAlphaMode(hf);
+        bp.src2 = hf.texOverWhite;
+        bp.alphaScale = Clamp(Cfg().hudOpacity, 0.f, 1.f);
+        const bool ok = g_blit.Copy(f.queue, hf.tex, D3D12_RESOURCE_STATE_RENDER_TARGET,
+                                    dst, D3D12_RESOURCE_STATE_RENDER_TARGET, bp);
+        vr->ReleaseHudImage(ok);
+        if (!ok) { g_blitFails.fetch_add(1, std::memory_order_relaxed); return; }
+    }
 
     layer.hudValid = true;
     layer.hudDistanceM = Clamp(Cfg().hudDistance, 0.3f, 20.f);
@@ -655,7 +661,7 @@ void ComposeHud(IVRBackend* vr, const Dx12Frame& f, VRSubmitLayer& layer) {
     layer.hudFollowDeg = Clamp(Cfg().hudFollowDeg, 1.f, 180.f);
     layer.hudFollowRadiusM = Clamp(Cfg().hudFollowRadius, 0.05f, 5.f);
     layer.hudRecenter = HudTakeRecenter();
-    g_hudFrames.fetch_add(1, std::memory_order_relaxed);
+    if (dst) g_hudFrames.fetch_add(1, std::memory_order_relaxed);
 }
 
 // Everything that rides on top of the world: the HUD, then the belt's items and the weapon wheel (overlay_layers.h).
@@ -910,7 +916,9 @@ void AsyncXrLoop(IVRBackend* vr) {
         }
         const bool resumed = fi.shouldRender && lastVisibleTime > 0 &&
             (wasHidden || fi.displayTimeNs < lastVisibleTime || fi.displayTimeNs - lastVisibleTime > 250000000);
-        if (resumed) g_replayWakeSerial.fetch_add(1, std::memory_order_release);
+        if (resumed) {
+            g_replayWakeSerial.fetch_add(1, std::memory_order_release);
+        }
         g_async.period.store(fi.displayPeriodNs, std::memory_order_relaxed);
         g_async.shouldRender.store(fi.shouldRender, std::memory_order_relaxed);
         g_async.displayTime.store(fi.displayTimeNs, std::memory_order_release);
@@ -927,28 +935,39 @@ void AsyncXrLoop(IVRBackend* vr) {
         wasHidden = false;
         lastVisibleTime = fi.displayTimeNs;
         {
-            std::lock_guard<std::mutex> g(g_async.mtx);
+            std::unique_lock<std::mutex> g(g_async.mtx);
             if (resumed) {
+                // The cached layer and any queued pair may have been rendered before tracking resumed.
                 minimumWakeSeq = g_async.seq.load(std::memory_order_relaxed) + (g_async.pendingHave ? 2 : 1);
-                LOGI("[stereo] headset resumed: waiting for a new stereo frame");
+                LOGI("[stereo] headset resumed: waiting for a new frame before reusing the projection layer");
             }
             if (g_async.deferred && AsyncPromoteLocked(vr)) g_async.promotedByXr.fetch_add(1, std::memory_order_relaxed);
             const uint64_t s = g_async.seq.load(std::memory_order_relaxed);
             const bool waitingForWakeFrame = s < minimumWakeSeq;
             VRSubmitLayer layer;
-            if (!waitingForWakeFrame && g_async.have) {
+            if (!waitingForWakeFrame && g_async.have && !g_async.promotionBlocked) {
                 layer = g_async.layer;
                 g_async.layer.hudRecenter = false;   // one-shot: the first submit carries it
             }
-            if (waitingForWakeFrame) {
-                layer.gpuComplete = true;
-            } else {
+            if (!waitingForWakeFrame) {
                 (s != lastSeq ? g_async.fresh : g_async.repeats).fetch_add(1, std::memory_order_relaxed);
                 lastSeq = s;
+            } else {
+                layer.gpuComplete = true;
             }
             stereo = layer.projectionValid;
+            const bool overlap = g_async.deferred && vr->CanOverlapDeferredSubmit();
+            if (overlap) {
+                g_async.submitting = true;
+                g.unlock();
+            }
             ok = vr->EndFrame(layer);
-            if (ok && !waitingForWakeFrame) g_async.shownSeq.store(s, std::memory_order_release);
+            if (overlap) {
+                g.lock();
+                g_async.submitting = false;
+                g_async.submitDone.notify_one();
+            }
+            if (ok && !waitingForWakeFrame && !g_async.promotionBlocked) g_async.shownSeq.store(s, std::memory_order_release);
         }
         if (!ok) g_submitFails.fetch_add(1, std::memory_order_relaxed);
         else {
@@ -1013,12 +1032,17 @@ void AsyncReleaseHeldLocked(IVRBackend* vr) {
 // ---- deferred publishing (see AsyncSubmitState::deferred) ----
 // Caller holds g_async.mtx. The pending frame becomes the published one once the GPU has finished it.
 bool AsyncPromoteLocked(IVRBackend* vr) {
-    if (!g_async.pendingHave || !g_async.fence || g_async.fence->GetCompletedValue() < g_async.pendingFence) return false;
-    vr->FlushDeferredReleases();
+    if (g_async.submitting || !g_async.pendingHave || !g_async.fence ||
+        g_async.fence->GetCompletedValue() < g_async.pendingFence) return false;
+    if (!vr->FlushDeferredReleases()) {
+        g_async.promotionBlocked = true;
+        return false;
+    }
     g_async.layer = g_async.pending;
     g_async.layer.gpuComplete = true;
     g_async.have = true;
     g_async.pendingHave = false;
+    g_async.promotionBlocked = false;
     g_async.seq.fetch_add(1, std::memory_order_relaxed);
     return true;
 }
@@ -1040,9 +1064,14 @@ bool AsyncRetirePending(IVRBackend* vr, double maxMs) {
         if (FAILED(g_async.fence->SetEventOnCompletion(want, g_async.fenceEvent))) break;
         WaitForSingleObject(g_async.fenceEvent, (DWORD)left + 1);
     }
+    std::unique_lock<std::mutex> g(g_async.mtx);
+    const double left = maxMs - (NowMs() - t0);
+    if (g_async.submitting && left > 0.0) {
+        g_async.submitDone.wait_for(g, std::chrono::duration<double, std::milli>(left),
+                                    [] { return !g_async.submitting; });
+    }
     g_async.retireWaits.fetch_add(1, std::memory_order_relaxed);
     g_async.retireWaitUs.fetch_add((long long)((NowMs() - t0) * 1000.0), std::memory_order_relaxed);
-    std::lock_guard<std::mutex> g(g_async.mtx);
     if (!g_async.pendingHave) return true;   // the XR thread promoted it meanwhile
     if (AsyncPromoteLocked(vr)) { g_async.promotedByPresent.fetch_add(1, std::memory_order_relaxed); return true; }
     g_async.retireTimeouts.fetch_add(1, std::memory_order_relaxed);
@@ -1201,6 +1230,13 @@ void ReplayShowFlat(IVRBackend* vr, const Dx12Frame& f, const BlitParams& bp, bo
     AsyncPublishFlat(vr, f, bp, shouldRender);
 }
 
+void WaitForPreviousReplayPair(uint64_t sequence) {
+    const ULONGLONG start = GetTickCount64();
+    while (sequence > 0 && g_async.shownSeq.load(std::memory_order_acquire) < sequence &&
+           GetTickCount64() - start < 14)
+        WaitForSingleObject(g_async.shownEvent, 2);
+}
+
 void ReplayPresentAsync(IVRBackend* vr, const Dx12Frame& f, const BlitParams& bp) {
     const double t0 = NowMs();
     VRFrameInfo fi;
@@ -1220,7 +1256,7 @@ void ReplayPresentAsync(IVRBackend* vr, const Dx12Frame& f, const BlitParams& bp
              (unsigned long long)g_firstReplayReport, discarded);
     }
     if (fi.shouldRender)
-        PublishEyeRequest(vr, f, fi);
+        PublishEyeRequest(vr, f, fi);  // the eye geometry the next engine frame latches
     else {
         std::lock_guard<std::mutex> lock(g_batonMtx);
         g_reqActive = false;
@@ -1257,7 +1293,8 @@ void ReplayPresentAsync(IVRBackend* vr, const Dx12Frame& f, const BlitParams& bp
         if (g_async.deferred) ReplayShowFlat(vr, f, bp, true, "the left eye's blit failed");
         return;
     }
-    if (!ReplayStereoSubmitSecondEye(f)) g_replayDropped.fetch_add(1, std::memory_order_relaxed);   // right = left this once
+    const bool replayed = ReplayStereoSubmitSecondEye(f);
+    if (!replayed) g_replayDropped.fetch_add(1, std::memory_order_relaxed);   // right = left this once
     StereoEyeReport right = rep;
     right.eye = 1;
     BlitEyeFromReport(vr, f, bp, right, true);
@@ -1265,7 +1302,7 @@ void ReplayPresentAsync(IVRBackend* vr, const Dx12Frame& f, const BlitParams& bp
     if (g_async.deferred) {
         {
             std::lock_guard<std::mutex> g(g_async.mtx);
-            AsyncReleaseHeldLocked(vr);   // queued: performed when this frame is promoted
+            AsyncReleaseHeldLocked(vr);
         }
         VRSubmitLayer layer;
         if (didStereo) {
@@ -1305,7 +1342,6 @@ void ReplayPresentAsync(IVRBackend* vr, const Dx12Frame& f, const BlitParams& bp
             LOGI("[stereo] replay: stereo pairs resume after %llu ms on the big screen", g_lastReplayPair - g_replayFlatSince);
         }
     }
-    g_lastSubmitMs.store((float)(NowMs() - t0), std::memory_order_relaxed);
     // Pace the game to the headset: never more than one pair waiting. A game faster than the refresh would
     // otherwise finish two pairs inside one headset frame now and then and the first is never shown (a
     // judder every ~25 frames at 94 vs 90 Hz); a slower one never waits here. The pair to have been shown is
@@ -1313,10 +1349,9 @@ void ReplayPresentAsync(IVRBackend* vr, const Dx12Frame& f, const BlitParams& bp
     // this present's own is still pending on the GPU and not counted in seq yet).
     const uint64_t published = g_async.seq.load(std::memory_order_relaxed);
     const uint64_t mustHaveShown = g_async.deferred ? published : (published ? published - 1 : 0);
-    const ULONGLONG waitStart = GetTickCount64();
-    while (mustHaveShown > 0 && g_async.shownSeq.load(std::memory_order_acquire) < mustHaveShown &&
-           GetTickCount64() - waitStart < 14)
-        WaitForSingleObject(g_async.shownEvent, 2);
+    WaitForPreviousReplayPair(mustHaveShown);
+    g_lastSubmitMs.store((float)(NowMs() - t0), std::memory_order_relaxed);
+
 }
 
 bool StereoReplayVisible() {
