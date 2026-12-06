@@ -711,21 +711,20 @@ public:
             in.controllerConnected[h] = tr.hand[h].valid || in.indexTrigger[h] > 0.01f ||
                                         in.handTrigger[h] > 0.01f || std::fabs(v.x) > 0.01f || std::fabs(v.y) > 0.01f;
         }
-        uint32_t b = 0;
-        if (GetBool(actions_.btnA)) b |= VRB_A;
-        if (GetBool(actions_.btnB)) b |= VRB_B;
-        if (GetBool(actions_.btnX)) b |= VRB_X;
-        if (GetBool(actions_.btnY)) b |= VRB_Y;
-        if (GetBool(actions_.btnMenu)) b |= VRB_Menu;
-        if (GetBool(actions_.dpad[0])) b |= VRB_DpadUp;
-        if (GetBool(actions_.dpad[1])) b |= VRB_DpadDown;
-        if (GetBool(actions_.dpad[2])) b |= VRB_DpadLeft;
-        if (GetBool(actions_.dpad[3])) b |= VRB_DpadRight;
-        if (GetBool(actions_.bumper[0])) b |= VRB_LBumper;
-        if (GetBool(actions_.bumper[1])) b |= VRB_RBumper;
-        if (GetBool(actions_.stickClick[HandLeft]))  b |= VRB_LThumb;
-        if (GetBool(actions_.stickClick[HandRight])) b |= VRB_RThumb;
-        in.buttons = b;
+        ReadButton(actions_.btnA, VRB_A, in);
+        ReadButton(actions_.btnB, VRB_B, in);
+        ReadButton(actions_.btnX, VRB_X, in);
+        ReadButton(actions_.btnY, VRB_Y, in);
+        ReadButton(actions_.btnMenu, VRB_Menu, in);
+        ReadButton(actions_.dpad[0], VRB_DpadUp, in);
+        ReadButton(actions_.dpad[1], VRB_DpadDown, in);
+        ReadButton(actions_.dpad[2], VRB_DpadLeft, in);
+        ReadButton(actions_.dpad[3], VRB_DpadRight, in);
+        ReadButton(actions_.bumper[0], VRB_LBumper, in);
+        ReadButton(actions_.bumper[1], VRB_RBumper, in);
+        ReadButton(actions_.stickClick[HandLeft], VRB_LThumb, in);
+        ReadButton(actions_.stickClick[HandRight], VRB_RThumb, in);
+        const uint32_t b = in.buttons;
         in.frameController = frameActive_;
 
         LogInputCensus(tr.time);
@@ -1240,12 +1239,14 @@ private:
         return out;
     }
 
-    bool GetBool(XrAction a) {
-        if (!a) return false;
-        XrActionStateGetInfo gi{XR_TYPE_ACTION_STATE_GET_INFO};
-        gi.action = a;
-        XrActionStateBoolean s{XR_TYPE_ACTION_STATE_BOOLEAN};
-        return XR_SUCCEEDED(xrGetActionStateBoolean(session_, &gi, &s)) && s.isActive && s.currentState;
+    void ReadButton(XrAction action, VRButton button, VRInputState& input) {
+        if (!action) return;
+        XrActionStateGetInfo info{XR_TYPE_ACTION_STATE_GET_INFO};
+        info.action = action;
+        XrActionStateBoolean state{XR_TYPE_ACTION_STATE_BOOLEAN};
+        if (XR_FAILED(xrGetActionStateBoolean(session_, &info, &state)) || !state.isActive) return;
+        input.activeButtons |= button;
+        if (state.currentState) input.buttons |= button;
     }
     // `bound` (optional) says whether the action has a source at all in the current profile.
     float GetFloat(XrAction a, bool* bound = nullptr) {

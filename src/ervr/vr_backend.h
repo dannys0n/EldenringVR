@@ -34,6 +34,7 @@ enum VRButton : uint32_t {
 
 struct VRInputState {
     uint32_t buttons = 0;
+    uint32_t activeButtons = 0;  // available OpenXR digital actions, including released buttons
     float indexTrigger[2]{};   // 0..1
     float handTrigger[2]{};    // grip 0..1
     float thumb[2][2]{};       // [hand][x,y] -1..1

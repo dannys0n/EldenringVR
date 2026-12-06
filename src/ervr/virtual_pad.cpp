@@ -69,6 +69,8 @@ Pulse g_pulses[kMaxPulses];
 // Tap/hold trackers.
 struct HoldTracker { bool down = false; double since = 0; bool consumed = false; };
 HoldTracker g_menuHold, g_lthumbHold;
+bool g_stickChord = false;
+bool g_physicalMenuHold = false;
 double g_lastSnap = -1e9;
 int g_lastDpadDir = 0;
 bool g_snapActive = false;
@@ -162,7 +164,12 @@ void VirtualPadUpdate(double now) {
     const Config& c = Cfg();
     VRTracking tr; VRInputState in;
     VPad pad;
-    if (!GetLatestVRState(tr, in) || (!in.controllerConnected[0] && !in.controllerConnected[1])) {
+    if (!GetLatestVRState(tr, in) || (!in.activeButtons && !in.controllerConnected[0] && !in.controllerConnected[1])) {
+        // Loss of the input session must not complete a held menu gesture.
+        g_menuHold = {};
+        g_lthumbHold = {};
+        g_stickChord = false;
+        g_physicalMenuHold = false;
         // Keep watching the game's menu state without controllers too (same thread, a few
         // reads): the readers earn trust as menus open and close, and unattended runs -
         // no headset, autopilot tapping START - can verify them from the [menu] log lines.
@@ -228,22 +235,37 @@ void VirtualPadUpdate(double now) {
     // menu button for its own dashboard (Link, Air Link, Steam Link, Virtual Desktop's SteamVR mode), so there
     // the game's menu could not be opened at all (2026-11-04, Quest 2 and 3). While the chord is held neither
     // click reaches the game (no crouch, no lock-on) and the left click's hold does not toggle menu navigation.
-    static bool s_stickChord = false;
     const uint32_t bothSticks = VRB_LThumb | VRB_RThumb;
-    s_stickChord = c.menuStickChord &&
-                   ((in.buttons & bothSticks) == bothSticks || (s_stickChord && (in.buttons & bothSticks) != 0));
-    if (s_stickChord) { in.buttons &= ~bothSticks; g_lthumbHold.consumed = true; }
-    bool menuDown = (in.buttons & VRB_Menu) != 0 || padMenu || s_stickChord;
-    if (menuDown && !g_menuHold.down) { g_menuHold = {true, now, false}; }
+    const bool lostChord = g_stickChord && (in.activeButtons & bothSticks) != bothSticks;
+    g_stickChord = c.menuStickChord && !lostChord &&
+                   ((in.buttons & bothSticks) == bothSticks || (g_stickChord && (in.buttons & bothSticks) != 0));
+    if (g_stickChord) { in.buttons &= ~bothSticks; g_lthumbHold.consumed = true; }
+    const bool physicalMenu = (in.buttons & VRB_Menu) != 0;
+    const bool menuDown = physicalMenu || padMenu || g_stickChord;
+    if (!menuDown && (lostChord || (g_physicalMenuHold && !(in.activeButtons & VRB_Menu)))) {
+        g_menuHold = {};
+        g_physicalMenuHold = false;
+    }
+    if (menuDown && !g_menuHold.down) {
+        g_menuHold = {true, now, false};
+        g_physicalMenuHold = physicalMenu && !padMenu && !g_stickChord;
+    }
     bool pressedStart = false, pressedBack = false;
-    if (menuDown && !g_menuHold.consumed && now - g_menuHold.since >= c.menuHoldForBack) {
-        AddPulse(XINPUT_GAMEPAD_BACK, now, c.gesturePressDuration); g_menuHold.consumed = true; pressedBack = true;
+    // A release sampled just past the threshold still completes a hold.
+    if (g_menuHold.down && !g_menuHold.consumed && now - g_menuHold.since >= c.menuHoldForBack) {
+        AddPulse(XINPUT_GAMEPAD_BACK, now, c.gesturePressDuration);
+        g_menuHold.consumed = true;
+        pressedBack = true;
+        LOGI("[input] menu hold sent a map button pulse");
     }
     if (!menuDown && g_menuHold.down) {
-        if (!g_menuHold.consumed) { AddPulse(g_map.menu, now, c.gesturePressDuration); pressedStart = (g_map.menu == XINPUT_GAMEPAD_START); }
-        g_menuHold.down = false;
+        if (!g_menuHold.consumed) {
+            AddPulse(g_map.menu, now, c.gesturePressDuration);
+            pressedStart = (g_map.menu == XINPUT_GAMEPAD_START);
+        }
+        g_menuHold = {};
+        g_physicalMenuHold = false;
     }
-
     // ---- sticks -------------------------------------------------------------
     float lx = in.thumb[HandLeft][0],  ly = in.thumb[HandLeft][1];
     float rx = in.thumb[HandRight][0], ry = in.thumb[HandRight][1];

@@ -282,6 +282,7 @@ int main() {
     menu = 0;
     for (int i = 0; i < 5; ++i) Poll();
     input.buttons = VRB_LThumb | VRB_RThumb;
+    input.activeButtons = VRB_LThumb | VRB_RThumb;
     bool clickLeak = false;
     for (int i = 0; i < 3; ++i) clickLeak |= (Poll().wButtons & (XINPUT_GAMEPAD_LEFT_THUMB | XINPUT_GAMEPAD_RIGHT_THUMB)) != 0;
     Check(!clickLeak, "the stick clicks held together reach the game as neither crouch nor lock-on");
