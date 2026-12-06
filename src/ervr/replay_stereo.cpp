@@ -898,7 +898,7 @@ std::vector<PassList> g_passFrame;   // the collected frame, in submission order
 int PassLogSeconds() {
     static const int s = [] {
         wchar_t b[32] = {};
-        return GetEnvironmentVariableW(L"ERVR_PASS_LOG", b, 32) ? _wtoi(b) : 0;
+        return GetEnvironmentVariableW(L"ERVR_PASS_LOG", b, 32) ? _wtoi(b) : Cfg().replayPassLogSeconds;
     }();
     return s;
 }

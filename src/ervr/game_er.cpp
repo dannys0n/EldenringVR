@@ -1277,6 +1277,7 @@ struct FrameInfo {
     float baseYaw = 0;   // game camera yaw the HMD is relative to
     float basePitch = 0; // game camera pitch (from chr cam)
     bool  headValid = false; // HMD tracking is live (otherwise eye == anchor and there is no stereo)
+    double headPoseTimeSec = 0.0;
     Quat  headQ;         // HMD orientation in game frame (relative to tracking origin)
     Vec3  headP;         // HMD position in game frame (relative to the *tracking* origin)
     Vec3  headRel;       // HMD position relative to our own play-space origin (drift removed)
@@ -1668,6 +1669,7 @@ bool BuildFrame(uint8_t* player, FrameInfo& f, bool latePost = false, int write 
         if (dy != 0.f) { g_psOrigin = hp - Quat::YawQ(-dy).Rotate(hp - g_psOrigin); g_psInit = true; }
         Vec3 psOrigin = UpdateRecenter(hp, NowSec());
         f.headValid = true;
+        f.headPoseTimeSec = tr.time;
         f.headQ = hq; f.headP = hp; f.headRel = hp - psOrigin;
         f.eye = f.anchor + Quat::YawQ(f.baseYaw).Rotate(f.headRel);
         // Pitch-robust head yaw: atan2 of the forward vector alone collapses when you pitch the head toward
@@ -2118,6 +2120,7 @@ void UpdateCamera(uint8_t* player, const FrameInfo& f) {
         rep.fovY = (fov > 0.05f && fov < 3.2f) ? fov : 0.f;
         rep.headPos = ToGame(f.headP);
         rep.headRot = ToGame(f.headQ);
+        rep.headPoseTimeSec = f.headPoseTimeSec;
         // The report is NOT pushed here: the game's own step re-smooths the final camera
         // after this write (measured 20:13 session: yaw off in 3270 of 3270 checks,
         // position off >5 cm in half), so the image is rendered with a camera this pose
@@ -4212,6 +4215,66 @@ bool GameERApplySecondEyeCamera() {
 // present that will consume this report has not run yet).
 void GameERAfterPass1() { SafeRideProbeAfterPass1(); }
 
+static void TraceBodyPair(const PendingReport& report, const Vec3& finalCamera) {
+    struct EyeSample {
+        uint64_t pair = 0;
+        const uint8_t* player = nullptr;
+        Vec3 root, head, writtenCamera, finalCamera;
+    };
+    static EyeSample first;
+    static unsigned count = 0, skipped = 0;
+    static float rootSum = 0.f, rootMax = 0.f, headSum = 0.f, headMax = 0.f;
+    static float eyeGapSum = 0.f, eyeGapMax = 0.f, expectedGapSum = 0.f;
+    static double windowStart = NowSec();
+
+    EyeSample eye;
+    eye.pair = report.rep.pair;
+    eye.writtenCamera = report.pWritten;
+    eye.finalCamera = finalCamera;
+    uint8_t* player = MainPlayer();
+    Quat rootRotation;
+    if (player && ModelMatrixRoot(player, eye.root, rootRotation) &&
+        HeadBoneWorld(player, eye.root, rootRotation, eye.head)) {
+        eye.player = player;
+    }
+    if (report.rep.eye == 0) {
+        first = eye;
+        return;
+    }
+    if (report.rep.eye != 1 || !eye.player || eye.player != first.player || eye.pair != first.pair) {
+        ++skipped;
+        return;
+    }
+    const float root = (eye.root - first.root).Length();
+    const float head = (eye.head - first.head).Length();
+    const Vec3 writtenDelta = eye.writtenCamera - first.writtenCamera;
+    const Vec3 finalDelta = eye.finalCamera - first.finalCamera;
+    const float expectedGap = writtenDelta.Length();
+    const float eyeGapError = (finalDelta - writtenDelta).Length();
+    first.player = nullptr;
+    if (root < 2.f && head < 2.f && eyeGapError < 2.f) {
+        ++count;
+        rootSum += root; rootMax = std::max(rootMax, root);
+        headSum += head; headMax = std::max(headMax, head);
+        eyeGapSum += eyeGapError; eyeGapMax = std::max(eyeGapMax, eyeGapError);
+        expectedGapSum += expectedGap;
+    } else {
+        ++skipped;
+    }
+
+    const double now = NowSec();
+    if (now - windowStart >= 5.0 && count) {
+        const float scale = 1000.f / count;
+        LOGI("[body-pair] %u pairs, %u skipped | root shift avg/max %.1f/%.1f mm | head shift %.1f/%.1f mm | "
+             "requested eye separation %.1f mm | final separation vector error %.1f/%.1f mm",
+             count, skipped, rootSum * scale, rootMax * 1000.f, headSum * scale, headMax * 1000.f,
+             expectedGapSum * scale, eyeGapSum * scale, eyeGapMax * 1000.f);
+        count = skipped = 0;
+        rootSum = rootMax = headSum = headMax = eyeGapSum = eyeGapMax = expectedGapSum = 0.f;
+        windowStart = now;
+    }
+}
+
 void GameERFinalizePassReport() {
     PendingReport pr;
     {
@@ -4228,6 +4291,7 @@ void GameERFinalizePassReport() {
             const Quat qFinal = Quat::FromBasis({m[0], m[1], m[2]}, {m[4], m[5], m[6]},
                                                 {m[8], m[9], m[10]}).Normalized();
             const Vec3 pFinal{m[12], m[13], m[14]};
+            TraceBodyPair(pr, pFinal);
             Quat dq = (qFinal * pr.qWritten.Conj()).Normalized();   // world-frame delta, game space
             if (dq.w < 0.f) dq = {-dq.x, -dq.y, -dq.z, -dq.w};
             const Vec3 dp = pFinal - pr.pWritten;

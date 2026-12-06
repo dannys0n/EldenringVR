@@ -88,7 +88,7 @@ enum VRQuadLock { QuadLockBody = 0, QuadLockHead, QuadLockWorld };
 // wheel draws over a belt item and the calibration over everything.
 enum VROverlay {
     OverlayBelt0 = 0, OverlayBelt1, OverlayBelt2, OverlayBelt3, OverlayWheel, OverlayWheelCursor,
-    OverlayCalibPanel, OverlayCalibRingL, OverlayCalibRingR, OverlayCount
+    OverlayCalibPanel, OverlayCalibRingL, OverlayCalibRingR, OverlayHeadsetFps, OverlayCount
 };
 struct VROverlayQuad {
     bool  valid = false;
@@ -101,6 +101,7 @@ struct VROverlayQuad {
 struct VRSubmitLayer {
     bool projectionValid = false;   // stereo: views[] are the poses/fovs the eyes were RENDERED with
     VREyeView views[2];
+    double headPoseTimeSec = 0.0;  // Single-frame diagnostic, in the runtime clock domain
     bool  quadValid = false;        // flat layer: cinema mode, menus, mono fallback
     float quadDistanceM = 2.5f;
     float quadWidthM = 4.0f;        // height follows the quad image's aspect

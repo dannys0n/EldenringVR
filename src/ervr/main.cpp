@@ -231,6 +231,7 @@ DWORD WINAPI Worker(LPVOID) {
         }
         BackendsTick();
         if (IVRBackend* vr = ActiveBackend()) PatchesFollowHeadsetRefresh(vr->DisplayRefreshHz());
+        StereoFpsOverlayTick(t);
         VirtualPadUpdate(t);
         GameERTick();
         BodyHapticsTick(t);   // [bHaptics]: no-op at Level=0
@@ -296,6 +297,9 @@ DWORD WINAPI Worker(LPVOID) {
                      pt.msAvg[0], pt.msMax[0], pt.msAvg[1], pt.msMax[1], rs.ervrMsAvg[0], rs.ervrMsMax[0],
                      rs.ervrMsAvg[1], rs.ervrMsMax[1], rs.dxgiMsAvg[0], rs.dxgiMsMax[0], rs.dxgiMsAvg[1],
                      rs.dxgiMsMax[1], ss.waitFrameMsAvg, ss.waitFrameMsMax, ss.headsetHz);
+            if (Cfg().vrStereoMode == "replay" && pt.msAvg[0] > 0)
+                LOGI("[replay engine] frame hook wall ms avg/max %.2f/%.2f, ERVR present avg %.2f, DXGI present avg %.2f",
+                     pt.msAvg[0], pt.msMax[0], rs.ervrMsAvg[0], rs.dxgiMsAvg[0]);
             FrameProbeProfileReport();   // [Experimental] ProfileGroups
             // Below the headset's refresh the runtime fills the missing frames by reprojection -
             // judder and added latency are the cost. Game SPEED is not: the sim consumes the

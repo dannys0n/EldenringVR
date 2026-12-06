@@ -117,6 +117,8 @@ struct XrCallClock {
     double Avg() const { return n ? sumMs / n : 0.0; }
 };
 XrCallClock g_clkBegin, g_clkEnd, g_clkImage;
+struct RightEyeImageTiming { XrCallClock lock, acquire, wait; };
+RightEyeImageTiming g_clkRightEye;
 double QpcMs() {
     static const double f = [] { LARGE_INTEGER x; QueryPerformanceFrequency(&x); return (double)x.QuadPart; }();
     LARGE_INTEGER c; QueryPerformanceCounter(&c);
@@ -470,7 +472,7 @@ public:
     }
 
     ID3D12Resource* AcquireEyeImage(VREye eye) override {
-        return AcquireFrom(eyes_[eye]);
+        return AcquireFrom(eyes_[eye], 100000000, steamRuntime_ && eye == VREye(1) ? &g_clkRightEye : nullptr);
     }
     void ReleaseEyeImage(VREye eye) override { ReleaseTo(eyes_[eye]); }
     ID3D12Resource* AcquireQuadImage() override { return AcquireFrom(quad_); }
@@ -656,7 +658,7 @@ public:
             XrCompositionLayerQuad& q = overlayQuad[i];
             q = {XR_TYPE_COMPOSITION_LAYER_QUAD};
             q.layerFlags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;   // premultiplied, as the HUD
-            q.space = appSpace_;
+            q.space = i == OverlayHeadsetFps ? viewSpace_ : appSpace_;
             q.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
             q.subImage.swapchain = overlays_[i].handle;
             q.subImage.imageArrayIndex = 0;
@@ -707,6 +709,15 @@ public:
                      "swapchain image %.2f/%.2f (%ld frames, %ld images)%s",
                      g_clkBegin.Avg(), g_clkBegin.maxMs, g_clkEnd.Avg(), g_clkEnd.maxMs,
                      g_clkImage.Avg(), g_clkImage.maxMs, g_clkEnd.n, g_clkImage.n, own);
+            }
+            if (g_clkRightEye.lock.n) {
+                const auto& right = g_clkRightEye;
+                LOGI("[xr] 5s SteamVR right-eye image ms avg/max: lock %.2f/%.2f (%ld), "
+                     "acquire %.2f/%.2f (%ld), wait %.2f/%.2f (%ld), xrEndFrame %.2f/%.2f",
+                     right.lock.Avg(), right.lock.maxMs, right.lock.n,
+                     right.acquire.Avg(), right.acquire.maxMs, right.acquire.n,
+                     right.wait.Avg(), right.wait.maxMs, right.wait.n, g_clkEnd.Avg(), g_clkEnd.maxMs);
+                g_clkRightEye = {};
             }
             s_clkLog = e1;
             g_clkBegin = g_clkEnd = g_clkImage = XrCallClock{};
@@ -1231,8 +1242,11 @@ private:
         return true;
     }
 
-    ID3D12Resource* AcquireFrom(Swap& s, XrDuration timeout = 100000000) {
+    ID3D12Resource* AcquireFrom(Swap& s, XrDuration timeout = 100000000,
+                                RightEyeImageTiming* timing = nullptr) {
+        const double lockStart = timing ? QpcMs() : 0.0;
         std::lock_guard<std::recursive_mutex> g(g_mtx);
+        if (timing) timing->lock.Add(QpcMs() - lockStart);
         if (s.handle == XR_NULL_HANDLE) return nullptr;
         if (s.releasePending && (deferRelease_ || !ReleasePending(s))) return nullptr;
         if (s.writable) return nullptr;
@@ -1241,13 +1255,16 @@ private:
             uint32_t idx = 0;
             XrSwapchainImageAcquireInfo ai{XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO};
             const XrResult result = xrAcquireSwapchainImage(s.handle, &ai, &idx);
+            if (timing) timing->acquire.Add(QpcMs() - a0);
             if (XR_FAILED(result)) return nullptr;
             s.acquired = idx;
         }
         XrSwapchainImageWaitInfo wi{XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO};
         wi.timeout = timeout;
+        const double waitStart = timing ? QpcMs() : 0.0;
         const XrResult wr = xrWaitSwapchainImage(s.handle, &wi);
         const double waitEnd = QpcMs();
+        if (timing) timing->wait.Add(waitEnd - waitStart);
         g_clkImage.Add(waitEnd - a0);
         // A timeout keeps the image acquired but unwritable. The next attempt waits on the same index.
         if (wr == XR_TIMEOUT_EXPIRED) return nullptr;

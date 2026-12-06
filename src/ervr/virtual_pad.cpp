@@ -638,6 +638,10 @@ MoveIntent VirtualPadGetMove() { std::lock_guard<std::mutex> g(g_mtx); return g_
 bool VirtualPadMerge(XINPUT_STATE& st) {
     VPad p;
     { std::lock_guard<std::mutex> g(g_mtx); p = g_pad; }
+    static std::atomic<bool> s_mapRead{false};
+    const bool mapDown = p.active && (p.buttons & XINPUT_GAMEPAD_BACK);
+    if (!s_mapRead.exchange(mapDown, std::memory_order_relaxed) && mapDown)
+        LOGI("[input] XInput read the virtual map button");
     if (!p.active) return false;
     XINPUT_GAMEPAD& g = st.Gamepad;
     uint16_t before = g.wButtons;

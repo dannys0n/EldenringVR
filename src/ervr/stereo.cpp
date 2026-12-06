@@ -1,4 +1,4 @@
-﻿#include "stereo.h"
+#include "stereo.h"
 #include "debug_keys.h"
 #include "dx12_blit.h"
 #include "frame_probe.h"
@@ -8,8 +8,11 @@
 #include "replay_stereo.h"
 #include "vr_backend.h"
 #include "overlay_layers.h"
+#include "overlay_text.h"
 #include <cstdio>
+#include <cstring>
 #include <string>
+#include <string_view>
 #include "config.h"
 #include "log.h"
 #include <windows.h>
@@ -33,6 +36,8 @@ bool           g_bound = false;
 ID3D12Device*  g_boundDevice = nullptr;
 
 std::atomic<long>  g_frames{0}, g_submitFails{0}, g_blitFails{0}, g_stereoFrames{0};
+std::atomic<uint64_t> g_freshStereoSubmits{0};
+std::atomic<uint64_t> g_desktopPresents{0};
 std::atomic<long>  g_eyeBlits[2]{};   // successful per-eye blits (L, R)
 std::atomic<long>  g_eyeDesync{0};    // report popped with the wrong eye for the pass
 std::atomic<long>  g_hudFrames{0};    // HUD layers submitted since the last read
@@ -461,8 +466,13 @@ bool AsyncPromoteLocked(IVRBackend* vr);
 // swapchain image, echoing the pose/FOV the image was really rendered with into g_submit.
 // `hold`: keep the image acquired (AsyncSubmit) - released with its pair's other eye, under
 // the submit lock, so the XR thread never shows a left eye from one pair with the right from another.
+struct EyeBlitTiming {
+    double acquireMs = 0;
+    double copySubmitMs = 0;
+};
+
 bool BlitEyeFromReport(IVRBackend* vr, const Dx12Frame& f, const BlitParams& bpBase,
-                       const StereoEyeReport& rep, bool hold = false) {
+                       const StereoEyeReport& rep, bool hold = false, EyeBlitTiming* timing = nullptr) {
     const VREyeView& want = g_pairViews[rep.pair % kPairRing][rep.eye & 1];
     if ((want.fov.angleRight - want.fov.angleLeft) < 0.01f) return false;
     if (rep.fovY <= 0.01f) return false;
@@ -513,7 +523,9 @@ bool BlitEyeFromReport(IVRBackend* vr, const Dx12Frame& f, const BlitParams& bpB
     }
 
     bool ok = false;
+    const double acquireStart = timing ? NowMs() : 0;
     ID3D12Resource* dst = vr->AcquireEyeImage((VREye)e);
+    if (timing) timing->acquireMs = NowMs() - acquireStart;
     if (dst) {
         const D3D12_RESOURCE_DESC dd = dst->GetDesc();
         const Crop px = SnapCropToPixels(cr, ft, f.width, f.height, (uint32_t)dd.Width, dd.Height, ss);
@@ -521,8 +533,10 @@ bool BlitEyeFromReport(IVRBackend* vr, const Dx12Frame& f, const BlitParams& bpB
         ep.uvScaleX = px.su; ep.uvOffsetX = px.ou;
         ep.uvScaleY = px.sv; ep.uvOffsetY = px.ov;
         ep.dstFormat = vr->EyeFormat();
+        const double copyStart = timing ? NowMs() : 0;
         const bool copied = g_blit.Copy(f.queue, f.backBuffer, D3D12_RESOURCE_STATE_PRESENT,
                                         dst, D3D12_RESOURCE_STATE_RENDER_TARGET, ep);
+        if (timing) timing->copySubmitMs = NowMs() - copyStart;
         if (!copied) g_blitFails.fetch_add(1, std::memory_order_relaxed);
         else {
             g_submit[e].pose.pos = rep.headPos + rep.headRot.Rotate(want.pose.pos);
@@ -879,6 +893,7 @@ void FullPresent(IVRBackend* vr, const Dx12Frame& f, const BlitParams& bp) {
             g_frames.fetch_add(1, std::memory_order_relaxed);
             if (didStereo) {
                 g_stereoFrames.fetch_add(1, std::memory_order_relaxed);
+                g_freshStereoSubmits.fetch_add(1, std::memory_order_relaxed);
                 HudNoteStereoFrame();
             }
         }
@@ -894,6 +909,64 @@ void FullPresent(IVRBackend* vr, const Dx12Frame& f, const BlitParams& bp) {
 // A pair that misses a headset frame shows one frame later instead of costing the game a
 // whole extra frame of waiting (the synchronous loop parks the game thread to the NEXT slot,
 // and VDXR then halves the app's rate - the 45/90 Hz "rubberband in waves").
+// Leave a visible stereo pair available to the compositor while the next pair finishes.
+// Wait before opening the next OpenXR frame, without holding the publish lock or
+// forcing a target rate. Menus and stalled gameplay still have a bounded fallback.
+int64_t PanelPeriodNs(IVRBackend* vr, const VRFrameInfo& fi, int64_t previous) {
+    const float panel = vr->DisplayRefreshHz();
+    if (panel >= 50.f && panel <= 240.f) return static_cast<int64_t>(std::llround(1.0e9 / panel));
+    const int64_t sample = fi.displayPeriodNs;
+    // Some runtimes lengthen the predicted period on downshift. Keep the
+    // physical-rate estimate instead of dividing the new half-rate again.
+    if (sample >= 4000000 && sample <= 20000000 &&
+        (!previous || sample < previous * 3 / 2)) {
+        if (previous && std::abs(sample - previous) <= previous / 100) return previous;
+        const auto hz = std::llround(1.0e9 / sample);
+        return static_cast<int64_t>(std::llround(1.0e9 / hz));
+    }
+    return previous;
+}
+
+struct ReplayCadenceStats {
+    uint64_t last = 0;
+    unsigned samples = 0, early = 0, onHalf = 0, late = 0;
+    int64_t sumNs = 0, maxNs = 0, refreshNs = 0;
+
+    void Observe(const VRFrameInfo& fi, IVRBackend* vr) {
+        refreshNs = PanelPeriodNs(vr, fi, refreshNs);
+        if (!refreshNs || fi.displayTimeNs <= 0) return;
+        const auto display = static_cast<uint64_t>(fi.displayTimeNs);
+        if (last && display > last) {
+            const auto gap = static_cast<int64_t>(display - last);
+            if (gap < 1000000000) {
+                ++samples;
+                sumNs += gap;
+                maxNs = std::max(maxNs, gap);
+                if (gap < 3 * refreshNs / 2) ++early;
+                else if (gap <= 5 * refreshNs / 2) ++onHalf;
+                else ++late;
+            }
+        }
+        last = display;
+    }
+
+    void Print() {
+        if (!samples) return;
+        LOGI("[replay cadence] panel %.1f Hz, %u fresh-pair intervals: %.2f ms avg / %.2f ms max; "
+             "one refresh %u, two refreshes %u, three or more %u",
+             1e9 / refreshNs, samples,
+             sumNs / (1e6 * samples), maxNs / 1e6, early, onHalf, late);
+        samples = early = onHalf = late = 0;
+        sumNs = maxNs = 0;
+    }
+
+    void Clear() {
+        last = 0;
+        samples = early = onHalf = late = 0;
+        sumNs = maxNs = 0;
+    }
+};
+
 void AsyncXrLoop(IVRBackend* vr) {
     // Named, so profilers and the submission census can tell its runtime calls from the game's.
     using SetDesc = HRESULT(WINAPI*)(HANDLE, PCWSTR);
@@ -901,7 +974,20 @@ void AsyncXrLoop(IVRBackend* vr) {
         fn(GetCurrentThread(), L"ERVR XR");
     LOGI("[stereo] AsyncSubmit: the XR frame loop runs on its own thread - the headset gets a frame every "
          "refresh with the newest finished stereo pair, the game is never held by the runtime");
-    uint64_t lastSeq = 0, minimumWakeSeq = 0;
+    uint64_t lastSeq = 0, lastStereoSeq = 0, minimumWakeSeq = 0;
+    ReplayCadenceStats cadence;
+    struct PoseTiming {
+        unsigned count = 0;
+        double sumMs = 0.0, minMs = 0.0, maxMs = 0.0;
+        void Observe(double ms) {
+            if (!count) minMs = maxMs = ms;
+            minMs = std::min(minMs, ms);
+            maxMs = std::max(maxMs, ms);
+            sumMs += ms;
+            ++count;
+        }
+    };
+    PoseTiming freshPose, repeatedPose;
     int64_t lastVisibleTime = 0;
     bool wasHidden = false;
     double lastLog = NowMs(), lastRateWarn = 0.0;
@@ -917,6 +1003,7 @@ void AsyncXrLoop(IVRBackend* vr) {
         const bool resumed = fi.shouldRender && lastVisibleTime > 0 &&
             (wasHidden || fi.displayTimeNs < lastVisibleTime || fi.displayTimeNs - lastVisibleTime > 250000000);
         if (resumed) {
+            cadence.Clear();
             g_replayWakeSerial.fetch_add(1, std::memory_order_release);
         }
         g_async.period.store(fi.displayPeriodNs, std::memory_order_relaxed);
@@ -967,6 +1054,15 @@ void AsyncXrLoop(IVRBackend* vr) {
                 g_async.submitting = false;
                 g_async.submitDone.notify_one();
             }
+            if (ok && stereo && layer.headPoseTimeSec > 0.0) {
+                const double deltaMs = (fi.displayTimeSec - layer.headPoseTimeSec) * 1000.0;
+                (s == lastStereoSeq ? repeatedPose : freshPose).Observe(deltaMs);
+            }
+            if (ok && stereo && s != lastStereoSeq) {
+                if (g_mode.load(std::memory_order_relaxed) == static_cast<int>(StereoMode::Replay)) cadence.Observe(fi, vr);
+                g_freshStereoSubmits.fetch_add(1, std::memory_order_relaxed);
+                lastStereoSeq = s;
+            }
             if (ok && !waitingForWakeFrame && !g_async.promotionBlocked) g_async.shownSeq.store(s, std::memory_order_release);
         }
         if (!ok) g_submitFails.fetch_add(1, std::memory_order_relaxed);
@@ -1003,6 +1099,17 @@ void AsyncXrLoop(IVRBackend* vr) {
                          "missing frames (judder, added latency). Lower Resolution in the launcher or the game's "
                          "graphics settings; the [replay] GPU ms lines say which eye's work is the bulk.", pairs, hz);
                 }
+            }
+            cadence.Print();
+            if (freshPose.count || repeatedPose.count) {
+                LOGI("[wake pose] display minus tracking target ms, min/avg/max: fresh %u (%.1f/%.1f/%.1f), "
+                     "repeated %u (%.1f/%.1f/%.1f), runtime period %.2f ms",
+                     freshPose.count, freshPose.minMs, freshPose.count ? freshPose.sumMs / freshPose.count : 0.0,
+                     freshPose.maxMs, repeatedPose.count, repeatedPose.minMs,
+                     repeatedPose.count ? repeatedPose.sumMs / repeatedPose.count : 0.0, repeatedPose.maxMs,
+                     fi.displayPeriodNs * 1e-6);
+                freshPose = {};
+                repeatedPose = {};
             }
             stereoShown = 0;
             lastLog = now;
@@ -1239,6 +1346,9 @@ void WaitForPreviousReplayPair(uint64_t sequence) {
 
 void ReplayPresentAsync(IVRBackend* vr, const Dx12Frame& f, const BlitParams& bp) {
     const double t0 = NowMs();
+    static double previousPairEnd = 0;
+    const double priorEnd = previousPairEnd;
+    previousPairEnd = 0;
     VRFrameInfo fi;
     if (!AsyncFrameInfo(fi)) return;   // the XR thread has not had its first frame yet
     static uint64_t wakeSeen = 0; // only the present thread updates the reports it consumes
@@ -1265,10 +1375,12 @@ void ReplayPresentAsync(IVRBackend* vr, const Dx12Frame& f, const BlitParams& bp
     const bool haveRep = fi.shouldRender && PopReportForEye(0, rep);
     // Deferred publishing: the previous present's frame is released (shown) before this one acquires anything.
     // Its GPU work began a whole engine frame ago, so this rarely waits; when it does, it is the GPU pacing us.
+    const double retireStart = NowMs();
     if (g_async.deferred && !AsyncRetirePending(vr, 40.0)) {
         g_replayDropped.fetch_add(1, std::memory_order_relaxed);
         return;
     }
+    const double retireMs = NowMs() - retireStart;
     if (!haveRep) {
         // No stereo frame (menus, loading, cutscenes): the flat screen once the pairs have stopped.
         if (GetTickCount64() - g_lastReplayPair > kPumpStallMs)
@@ -1288,48 +1400,74 @@ void ReplayPresentAsync(IVRBackend* vr, const Dx12Frame& f, const BlitParams& bp
         }
         return;
     }
-    if (!BlitEyeFromReport(vr, f, bp, rep, true)) {
+    const double leftStart = NowMs();
+    EyeBlitTiming leftTiming, rightTiming;
+    if (!BlitEyeFromReport(vr, f, bp, rep, true, &leftTiming)) {
         // Deferred, a failed blit's image waits for a release only a published frame performs: show flat once.
         if (g_async.deferred) ReplayShowFlat(vr, f, bp, true, "the left eye's blit failed");
         return;
     }
+    const double replayStart = NowMs();
     const bool replayed = ReplayStereoSubmitSecondEye(f);
     if (!replayed) g_replayDropped.fetch_add(1, std::memory_order_relaxed);   // right = left this once
+    const double rightStart = NowMs();
     StereoEyeReport right = rep;
     right.eye = 1;
-    BlitEyeFromReport(vr, f, bp, right, true);
+    BlitEyeFromReport(vr, f, bp, right, true, &rightTiming);
+    const double publishStart = NowMs();
     const bool didStereo = g_async.held[0] && g_async.held[1];
+    double lockMs = 0, releaseMs = 0, hudMs = 0, overlayMs = 0, queueMs = 0;
+    const auto composeTimed = [&](VRSubmitLayer& layer) {
+        const double start = NowMs();
+        ComposeHud(vr, f, layer);
+        const double hudEnd = NowMs();
+        OverlayLayersCompose(vr, f, layer);
+        hudMs = hudEnd - start;
+        overlayMs = NowMs() - hudEnd;
+    };
     if (g_async.deferred) {
         {
+            const double lockStart = NowMs();
             std::lock_guard<std::mutex> g(g_async.mtx);
+            const double releaseStart = NowMs();
+            lockMs = releaseStart - lockStart;
             AsyncReleaseHeldLocked(vr);
+            releaseMs = NowMs() - releaseStart;   // queued: performed when this frame is promoted
         }
         VRSubmitLayer layer;
         if (didStereo) {
             layer.projectionValid = true;
             layer.views[0] = g_submit[0];
             layer.views[1] = g_submit[1];
+            layer.headPoseTimeSec = rep.headPoseTimeSec;
         } else {
             if (BlitQuad(vr, f, bp)) layer.quadValid = true;
             layer.quadDistanceM = Cfg().vrCinemaDistance;
             layer.quadWidthM = Cfg().vrCinemaWidth;
         }
-        ComposeLayers(vr, f, layer);
+        composeTimed(layer);
+        const double queueStart = NowMs();
         AsyncSetPending(f, layer);
+        queueMs = NowMs() - queueStart;
     } else {
+        const double lockStart = NowMs();
         std::lock_guard<std::mutex> g(g_async.mtx);
+        const double releaseStart = NowMs();
+        lockMs = releaseStart - lockStart;
         AsyncReleaseHeldLocked(vr);
+        releaseMs = NowMs() - releaseStart;
         VRSubmitLayer layer;
         if (didStereo) {
             layer.projectionValid = true;
             layer.views[0] = g_submit[0];
             layer.views[1] = g_submit[1];
+            layer.headPoseTimeSec = rep.headPoseTimeSec;
         } else {
             if (BlitQuad(vr, f, bp)) layer.quadValid = true;
             layer.quadDistanceM = Cfg().vrCinemaDistance;
             layer.quadWidthM = Cfg().vrCinemaWidth;
         }
-        ComposeLayers(vr, f, layer);
+        composeTimed(layer);
         g_async.layer = layer;
         g_async.have = true;
         g_async.seq.fetch_add(1, std::memory_order_relaxed);
@@ -1342,6 +1480,8 @@ void ReplayPresentAsync(IVRBackend* vr, const Dx12Frame& f, const BlitParams& bp
             LOGI("[stereo] replay: stereo pairs resume after %llu ms on the big screen", g_lastReplayPair - g_replayFlatSince);
         }
     }
+    const double paceStart = NowMs();
+    g_lastSubmitMs.store((float)(paceStart - t0), std::memory_order_relaxed);
     // Pace the game to the headset: never more than one pair waiting. A game faster than the refresh would
     // otherwise finish two pairs inside one headset frame now and then and the first is never shown (a
     // judder every ~25 frames at 94 vs 90 Hz); a slower one never waits here. The pair to have been shown is
@@ -1350,8 +1490,68 @@ void ReplayPresentAsync(IVRBackend* vr, const Dx12Frame& f, const BlitParams& bp
     const uint64_t published = g_async.seq.load(std::memory_order_relaxed);
     const uint64_t mustHaveShown = g_async.deferred ? published : (published ? published - 1 : 0);
     WaitForPreviousReplayPair(mustHaveShown);
-    g_lastSubmitMs.store((float)(NowMs() - t0), std::memory_order_relaxed);
 
+    // Render-thread wall time for successful pairs. GPU execution and failed retirement
+    // attempts are reported separately by the replay and deferred submission counters.
+    if (!didStereo || !replayed) return;
+    enum Stage { Retire, LeftBlit, ReplaySubmit, RightBlit, Publish, Pace, StageCount };
+    static double sums[StageCount]{}, maxima[StageCount]{};
+    static unsigned samples = 0;
+    const double end = NowMs();
+    previousPairEnd = end;
+    static double reportStart = t0;
+    // Outside this callback includes engine work, other Present hooks and their waits.
+    static double outsideSum = 0, outsideMax = 0;
+    static unsigned outsideSamples = 0;
+    if (priorEnd > 0) {
+        const double outsideMs = t0 - priorEnd;
+        outsideSum += outsideMs;
+        outsideMax = std::max(outsideMax, outsideMs);
+        ++outsideSamples;
+    }
+    const double details[]{leftTiming.acquireMs, leftTiming.copySubmitMs,
+                           rightTiming.acquireMs, rightTiming.copySubmitMs,
+                           lockMs, releaseMs, hudMs, overlayMs, queueMs};
+    static double detailSums[9]{}, detailMax[9]{};
+    for (int i = 0; i < 9; ++i) {
+        detailSums[i] += details[i];
+        detailMax[i] = std::max(detailMax[i], details[i]);
+    }
+    const double times[StageCount]{
+        retireMs, replayStart - leftStart, rightStart - replayStart,
+        publishStart - rightStart, paceStart - publishStart, end - paceStart};
+    for (int stage = 0; stage < StageCount; ++stage) {
+        sums[stage] += times[stage];
+        maxima[stage] = std::max(maxima[stage], times[stage]);
+    }
+    ++samples;
+    if (end - reportStart >= 5000.0) {
+        LOGI("[replay timing] %u pairs, render-thread ms avg/max: retire %.2f/%.2f, "
+             "left blit %.2f/%.2f, replay submit %.2f/%.2f, right blit %.2f/%.2f, "
+             "publish %.2f/%.2f, pace %.2f/%.2f",
+             samples, sums[Retire] / samples, maxima[Retire], sums[LeftBlit] / samples, maxima[LeftBlit],
+             sums[ReplaySubmit] / samples, maxima[ReplaySubmit], sums[RightBlit] / samples, maxima[RightBlit],
+             sums[Publish] / samples, maxima[Publish], sums[Pace] / samples, maxima[Pace]);
+        for (int stage = 0; stage < StageCount; ++stage) {
+            sums[stage] = 0.0;
+            maxima[stage] = 0.0;
+        }
+        LOGI("[replay detail] ms avg/max: outside callback %.2f/%.2f (%u intervals), "
+             "eye acquire L %.2f/%.2f R %.2f/%.2f, copy submit L %.2f/%.2f R %.2f/%.2f, "
+             "publish lock %.2f/%.2f, release %.2f/%.2f, HUD %.2f/%.2f, overlays %.2f/%.2f, "
+             "queue signal+lock %.2f/%.2f",
+             outsideSamples ? outsideSum / outsideSamples : 0.0, outsideMax, outsideSamples,
+             detailSums[0] / samples, detailMax[0], detailSums[2] / samples, detailMax[2],
+             detailSums[1] / samples, detailMax[1], detailSums[3] / samples, detailMax[3],
+             detailSums[4] / samples, detailMax[4], detailSums[5] / samples, detailMax[5],
+             detailSums[6] / samples, detailMax[6], detailSums[7] / samples, detailMax[7],
+             detailSums[8] / samples, detailMax[8]);
+        for (int i = 0; i < 9; ++i) detailSums[i] = detailMax[i] = 0;
+        outsideSum = outsideMax = 0;
+        outsideSamples = 0;
+        samples = 0;
+        reportStart = end;
+    }
 }
 
 bool StereoReplayVisible() {
@@ -1490,6 +1690,108 @@ void StereoOnPresent(const Dx12Frame& f) {
     }
 
     g_lastSubmitMs.store((float)(NowMs() - t0), std::memory_order_relaxed);
+}
+
+void StereoNoteDesktopPresent() { g_desktopPresents.fetch_add(1, std::memory_order_relaxed); }
+
+void StereoFpsOverlayTick(double nowSeconds) {
+    static double lastSample = 0.0;
+    static uint64_t lastCount = 0, lastDesktop = 0;
+    static char lastLabel[128]{};
+    const StereoMode mode = static_cast<StereoMode>(g_mode.load(std::memory_order_relaxed));
+    if (!Cfg().vrShowFpsOverlay || (mode != StereoMode::Full && mode != StereoMode::Replay)) {
+        if (lastSample > 0.0) {
+            OverlayPublishPose(OverlayHeadsetFps, false, {}, 0.f);
+            lastSample = 0.0;
+            lastLabel[0] = 0;
+        }
+        return;
+    }
+
+    Pose placement;
+    placement.pos = {0.29f, -0.24f, -0.85f};
+    placement.valid = true;
+    OverlayPublishPose(OverlayHeadsetFps, true, placement, 0.27f, 0.126f);
+
+    const double elapsed = nowSeconds - lastSample;
+    if (lastSample > 0.0 && elapsed < 0.75) return;
+    const char* modeName = mode == StereoMode::Replay ? "SINGLE-FRAME" :
+                           mode == StereoMode::Full ? "FULL STEREO" : mode == StereoMode::Cinema ? "CINEMA" :
+                           mode == StereoMode::DebugAlt ? "ALTERNATE EYE" : "OFF";
+    const uint64_t count = g_freshStereoSubmits.load(std::memory_order_relaxed);
+    const double fps = lastSample > 0.0 ? (count - lastCount) / elapsed : 0.0;
+    const uint64_t desktop = g_desktopPresents.load(std::memory_order_relaxed);
+    const double desktopFps = lastSample > 0.0 ? (desktop - lastDesktop) / elapsed : 0.0;
+    lastSample = nowSeconds;
+    lastCount = count;
+    lastDesktop = desktop;
+    IVRBackend* vr = ActiveBackend();
+    const float hz = vr ? vr->DisplayRefreshHz() : 0.f;
+    wchar_t temp[MAX_PATH]{};
+    const DWORD tempSize = GetTempPathW(MAX_PATH, temp);
+    if (tempSize > 0 && tempSize < MAX_PATH) {
+        const std::wstring file = std::wstring(temp) + L"ERVR-FPS-" + std::to_wstring(GetCurrentProcessId()) + L".txt";
+        HANDLE stream = CreateFileW(file.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (stream != INVALID_HANDLE_VALUE) {
+            char values[64];
+            const int length = std::snprintf(values, sizeof(values), "%.0f %.0f %.0f|%s\n", fps, desktopFps, hz, modeName);
+            DWORD written;
+            if (length > 0 && length < sizeof(values)) WriteFile(stream, values, static_cast<DWORD>(length), &written, nullptr);
+            CloseHandle(stream);
+        }
+    }
+
+    char asw[16] = "UNKNOWN";
+    if (tempSize > 0 && tempSize < MAX_PATH) {
+        const std::wstring sample = std::wstring(temp) + L"ERVR-ASW-" + std::to_wstring(GetCurrentProcessId()) + L".txt";
+        HANDLE stream = CreateFileW(sample.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                    nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (stream != INVALID_HANDLE_VALUE) {
+            FILETIME modified{}, current{};
+            GetSystemTimeAsFileTime(&current);
+            if (GetFileTime(stream, nullptr, nullptr, &modified)) {
+                const auto ticks = [](FILETIME t) {
+                    return (uint64_t(t.dwHighDateTime) << 32) | t.dwLowDateTime;
+                };
+                if (ticks(current) >= ticks(modified) && ticks(current) - ticks(modified) < 30000000) {
+                    char state[16]{};
+                    DWORD read = 0;
+                    if (ReadFile(stream, state, sizeof(state) - 1, &read, nullptr)) {
+                        if (std::strcmp(state, "NOT SEEN YET") == 0 ||
+                            (read == 8 && state[2] == ':' && state[5] == ':' &&
+                             std::strspn(state, "0123456789:") == 8)) {
+                            std::snprintf(asw, sizeof(asw), "%s", state);
+                        }
+                    }
+                }
+            }
+            CloseHandle(stream);
+        }
+    }
+    char label[128];
+    if (hz > 0.f) std::snprintf(label, sizeof(label), "%.0f FPS / %.0f HZ|ASW LAST ACTIVE: %s|%.0f DESKTOP PRESENTS/S|MODE: %s", fps, hz, asw, desktopFps, modeName);
+    else std::snprintf(label, sizeof(label), "%.0f FPS / -- HZ|ASW LAST ACTIVE: %s|%.0f DESKTOP PRESENTS/S|MODE: %s", fps, asw, desktopFps, modeName);
+    if (std::strcmp(lastLabel, label) == 0) return;
+    std::strcpy(lastLabel, label);
+    static Canvas canvas;
+    static std::vector<uint32_t> pixels;
+    CanvasInit();
+    canvas.Reset(256, 120);
+    canvas.Rect(0, 0, 256, 120, Col(0x101015, 0.82f));
+    const std::string_view readout(label);
+    const size_t split = readout.find('|');
+    const auto headset = readout.substr(0, split);
+    const size_t endAsw = readout.find('|', split + 1);
+    const auto status = readout.substr(split + 1, endAsw - split - 1);
+    const size_t endMonitor = readout.find('|', endAsw + 1);
+    const auto monitor = readout.substr(endAsw + 1, endMonitor - endAsw - 1);
+    const auto test = readout.substr(endMonitor + 1);
+    CanvasText(canvas, headset, 128, 25, TextFit(headset, 22.f, 232.f), Col(0xFFFFFF, 1.f));
+    CanvasText(canvas, status, 128, 50, TextFit(status, 17.f, 232.f), Col(0xDDDDDD, 1.f));
+    CanvasText(canvas, monitor, 128, 74, TextFit(monitor, 17.f, 232.f), Col(0xDDDDDD, 1.f));
+    CanvasText(canvas, test, 128, 100, TextFit(test, 19.f, 232.f), Col(0xFFFFFF, 1.f));
+    canvas.EncodeSrgb(pixels, 1.f);
+    OverlayPublishImage(OverlayHeadsetFps, canvas.w, canvas.h, pixels);
 }
 
 StereoStats StereoGetStats() {

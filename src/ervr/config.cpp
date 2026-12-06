@@ -102,6 +102,7 @@ void Config::Load(const std::wstring& path) {
     vrPairRateHz     = GetI(ini, L"VR", L"PairRateHz", vrPairRateHz);
     vrCinemaDistance = GetF(ini, L"VR", L"CinemaDistance", vrCinemaDistance);
     vrCinemaWidth    = GetF(ini, L"VR", L"CinemaWidth", vrCinemaWidth);
+    vrShowFpsOverlay = GetB(ini, L"VR", L"ShowFpsOverlay", vrShowFpsOverlay);
     vrMirrorWindow   = GetB(ini, L"VR", L"MirrorWindow", vrMirrorWindow);
     vrHeadsetRefreshHz = GetI(ini, L"VR", L"HeadsetRefreshHz", vrHeadsetRefreshHz);
     vrLimiterFollowsHeadset = GetB(ini, L"VR", L"LimiterFollowsHeadset", vrLimiterFollowsHeadset);
@@ -583,6 +584,7 @@ void Config::Load(const std::wstring& path) {
     profileGroups     = GetB(ini, L"Experimental", L"ProfileGroups", profileGroups);
     profileSample     = GetB(ini, L"Experimental", L"ProfileSample", profileSample);
     replayCensus      = GetB(ini, L"Experimental", L"ReplayCensus", replayCensus);
+    replayPassLogSeconds = GetI(ini, L"Experimental", L"ReplayPassLogSeconds", replayPassLogSeconds);
     replayStereo      = GetI(ini, L"Experimental", L"ReplayStereo", replayStereo);
     replayEyeOffset   = GetF(ini, L"Experimental", L"ReplayEyeOffset", replayEyeOffset);
     replayMatrixCensus = GetF(ini, L"Experimental", L"ReplayMatrixCensus", replayMatrixCensus);

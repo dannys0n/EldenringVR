@@ -92,6 +92,7 @@ void OnReShadePresent(reshade::api::effect_runtime* runtime) {
 void OnFinishPresent(reshade::api::command_queue*, reshade::api::swapchain* sc) {
     ReplayStereoPresentScope(false);   // opened in OnPresent: ReShade's work and the real Present are over
     if (!t_presentEnd || sc->get_device()->get_api() != reshade::api::device_api::d3d12) return;
+    StereoNoteDesktopPresent();
     const long long us = QpcToUs(QpcNow() - t_presentEnd);
     const int pass = t_presentPass;
     t_presentEnd = 0;

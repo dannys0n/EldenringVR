@@ -41,6 +41,7 @@ struct Config {
     int   vrPairRateHz = 0;                // 0 = headset refresh / 2
     float vrCinemaDistance = 2.5f;         // m in front of the head
     float vrCinemaWidth = 4.0f;            // m; height follows the back buffer's aspect
+    bool  vrShowFpsOverlay = false;       // count fresh stereo submissions in a headset overlay
     bool  vrMirrorWindow = true;           // keep presenting to the monitor as well
     // Headset refresh rate requested through XR_FB_display_refresh_rate at session start.
     // 0 = keep the runtime's/streamer's rate; N = the supported rate nearest N. VDXR only
@@ -978,6 +979,7 @@ struct Config {
     // of the game's submissions (command lists, fence signals/waits, CPU fence waits, list/allocator resets)
     // against its presents, 25 s after the player is in the world. Read at launch.
     bool  replayCensus = false;
+    int replayPassLogSeconds = 0;
     // Single-frame stereo by replay (replay_stereo.h), in development: 1 = every game command list is recorded
     // again into a shadow list and the frame's shadows are executed a second time before the present, camera
     // unchanged (the mechanism test: the second run must reproduce the frame). Read at launch.

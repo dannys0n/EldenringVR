@@ -66,6 +66,7 @@ struct StereoEyeReport {
     float    fovY = 0;       // vertical FOV the game rendered with, radians. 0 = unknown -> cinema
     Vec3     headPos;        // head pose the frame was built on, XR (stage) convention
     Quat     headRot;
+    double   headPoseTimeSec = 0.0; // runtime prediction time of the tracked pose used by the camera
 };
 // Game thread, at the end of the UpdateCamera that consumed the request.
 void StereoReportEye(const StereoEyeReport& r);
@@ -92,6 +93,8 @@ struct StereoStats {
     bool  asyncSubmit = false;    // [VR] AsyncSubmit live: xrWaitFrame runs on the XR thread, not the game's
 };
 StereoStats StereoGetStats();
+void StereoFpsOverlayTick(double nowSeconds);
+void StereoNoteDesktopPresent();
 // StereoMode=replay with its XR thread running and the runtime showing the app (shouldRender): the frames
 // the game draws now will be replayed for the second eye.
 bool StereoReplayVisible();
