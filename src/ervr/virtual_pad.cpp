@@ -384,15 +384,18 @@ void VirtualPadUpdate(double now) {
         g_lthumbHold.down = false;
     }
 
-    // Title screen / loading / character creation, Steam Frame only: the contributor's Frame did not move the cursor
-    // there with the analog stick (PR #2), so a tilt of either stick becomes repeated D-pad presses. Every other
+    // Title screen / loading / character creation: the Steam Frame contributor's Frame did not move the cursor
+    // there with the analog stick (PR #2), so a tilt of either stick becomes repeated D-pad presses. By default other
     // controller keeps the analog stick these screens navigate with (a held D-pad stopped the selection, 2026-08-21),
     // and the right stick that turns the character in character creation.
-    static int s_titleDir = 0; static double s_titleNext = 0;
-    if (!in.frameController || !c.menuNavEnabled || GameERPlayerActive()) {
+    // TitleDpad maps only the left stick on other controllers, keeping right-stick input.
+    static int s_titleDir = 0;
+    static double s_titleNext = 0;
+    if ((!in.frameController && !c.menuNavTitleDpad) || !c.menuNavEnabled || GameERPlayerActive()) {
         s_titleDir = 0;
     } else {
-        float tx = std::fabs(lx) > std::fabs(rx) ? lx : rx, ty = std::fabs(ly) > std::fabs(ry) ? ly : ry;
+        const float tx = in.frameController && std::fabs(rx) > std::fabs(lx) ? rx : lx;
+        const float ty = in.frameController && std::fabs(ry) > std::fabs(ly) ? ry : ly;
         int dir = 0;
         if (std::fabs(tx) > 0.5f || std::fabs(ty) > 0.5f) {
             if (std::fabs(tx) > std::fabs(ty)) dir = tx > 0 ? 4 : 3; else dir = ty > 0 ? 1 : 2;
@@ -403,7 +406,8 @@ void VirtualPadUpdate(double now) {
             s_titleNext = now + (dir != s_titleDir ? 0.45 : 0.18);
         }
         s_titleDir = dir;
-        lx = ly = rx = ry = 0.f;
+        if (in.frameController) lx = ly = rx = ry = 0.f;
+        else lx = ly = 0.f;
     }
 
     // ---- movement basis --------------------------------------------------------

@@ -580,6 +580,7 @@ struct Config {
 
     // [MenuNav]  left stick acts as a held D-pad while a menu is open (game auto-repeats), gestures muted
     bool  menuNavEnabled = true;
+    bool  menuNavTitleDpad = false;
     float menuNavThreshold = 0.55f;       // stick deflection that counts as a D-pad press (hysteresis: releases at 0.6x)
     bool  menuNavFollowStart = true;      // no memory flag: enter on our START press, leave on the next START/BACK
     float menuNavToggleHold = 0.5f;       // hold left stick click (no tilt) this long -> toggle menu mode; 0 = off

@@ -540,6 +540,7 @@ void Config::Load(const std::wstring& path) {
     fpForceRollDeg  = GetF(ini, L"FirstPerson", L"ForceRollDeg", fpForceRollDeg);
 
     menuNavEnabled = GetB(ini, L"MenuNav", L"Enabled", menuNavEnabled);
+    menuNavTitleDpad = GetB(ini, L"MenuNav", L"TitleDpad", GetB(ini, L"MenuNav", L"TitleVerticalDpad", menuNavTitleDpad));
     menuNavThreshold = GetF(ini, L"MenuNav", L"Threshold", menuNavThreshold);
     menuNavFollowStart = GetB(ini, L"MenuNav", L"FollowStartButton", menuNavFollowStart);
     menuNavToggleHold = GetF(ini, L"MenuNav", L"ToggleHold", menuNavToggleHold);
