@@ -425,10 +425,10 @@ void OnPresent(reshade::api::command_queue* queue, reshade::api::swapchain* sc,
     // levels inside ReplayStereoOnPresent) are ERVR's, never shadowed as the game's.
     ReplayStereoPresentScope(true);
     ReplayStereoOnPresent(f);
-    // Before the stereo path consumes the capture: optionally paint the panel onto the
-    // game's own frame, so the monitor shows what the headset gets ([HUD] MirrorPanel).
-    HudMirrorPanel(f);
     StereoOnPresent(f);
+    // The headset has copied the scene and its HUD layer. Restore the native UI
+    // to the game's desktop image without drawing it into either eye a second time.
+    HudMirrorPanel(f);
     // After the layer has been composed: closes this pass's UI capture and re-arms for the
     // next one, so a pass that draws no UI reports "no HUD" instead of re-submitting a
     // stale image. Cheap no-op when the HUD layer is off.
