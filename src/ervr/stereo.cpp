@@ -63,6 +63,8 @@ float             g_reqFovWrite = 0; // radians, already in Cam_Fov's own axis
 int               g_nextEye = 0;     // toggled by the GAME thread, so alternation is exactly
                                      // one eye per game frame however the threads are phased
 uint64_t          g_lastReportTick = 0;
+uint64_t          g_firstReplayReport = 0; // minimum pair accepted after a headset wake
+std::atomic<uint64_t> g_replayWakeSerial{0};
 
 // Reports come back through a FIFO, not a single slot. ELDEN RING's game thread runs ahead
 // of present by a frame or more, so "the newest report" is not the frame being presented -
@@ -242,6 +244,7 @@ void ReleaseLocked() {
     std::lock_guard<std::mutex> b(g_batonMtx);
     g_reqActive = false;
     g_repHead = g_repCount = 0;
+    g_firstReplayReport = 0;
 }
 
 } // namespace
@@ -317,6 +320,8 @@ void RepTrace(const char* what, int eye, uint64_t pair, const char* note) {
 // in front of the pops (one desync + one stale-eye submit per frame, measured 19:15).
 void StereoReportEye(const StereoEyeReport& r) {
     std::lock_guard<std::mutex> g(g_batonMtx);
+    if (g_mode.load(std::memory_order_relaxed) == static_cast<int>(StereoMode::Replay) &&
+        r.pair < g_firstReplayReport) return;
     g_lastReportTick = GetTickCount64();
     const int e = r.eye & 1;
     if (g_lastPoppedValid[e] && r.pair <= g_lastPopped[e]) {
@@ -843,17 +848,28 @@ void AsyncXrLoop(IVRBackend* vr) {
         fn(GetCurrentThread(), L"ERVR XR");
     LOGI("[stereo] AsyncSubmit: the XR frame loop runs on its own thread - the headset gets a frame every "
          "refresh with the newest finished stereo pair, the game is never held by the runtime");
-    uint64_t lastSeq = 0;
+    uint64_t lastSeq = 0, minimumWakeSeq = 0;
+    int64_t lastVisibleTime = 0;
+    bool wasHidden = false;
     double lastLog = NowMs(), lastRateWarn = 0.0;
     long stereoShown = 0;   // headset frames this window that showed a stereo pair (the world, not the big screen)
     while (g_async.running.load(std::memory_order_acquire)) {
         VRFrameInfo fi;
-        if (!WaitBegin(vr, fi)) { Sleep(2); continue; }   // session not running / not visible yet
+        if (!WaitBegin(vr, fi)) {
+            wasHidden = true;
+            g_async.shouldRender.store(false, std::memory_order_relaxed);
+            Sleep(2);
+            continue;
+        }
+        const bool resumed = fi.shouldRender && lastVisibleTime > 0 &&
+            (wasHidden || fi.displayTimeNs < lastVisibleTime || fi.displayTimeNs - lastVisibleTime > 250000000);
+        if (resumed) g_replayWakeSerial.fetch_add(1, std::memory_order_release);
         g_async.period.store(fi.displayPeriodNs, std::memory_order_relaxed);
         g_async.shouldRender.store(fi.shouldRender, std::memory_order_relaxed);
         g_async.displayTime.store(fi.displayTimeNs, std::memory_order_release);
         bool ok = false, stereo = false;
         if (!fi.shouldRender) {
+            wasHidden = true;
             // Not visible (headset off the face, tracking lost): the runtime throttles xrEndFrame (VDXR ~100 ms a
             // call, 2026-11-12) - an empty frame, and never under the submit lock the game's presents need.
             VRSubmitLayer none;
@@ -861,20 +877,31 @@ void AsyncXrLoop(IVRBackend* vr) {
             if (!vr->EndFrame(none)) g_submitFails.fetch_add(1, std::memory_order_relaxed);
             continue;
         }
+        wasHidden = false;
+        lastVisibleTime = fi.displayTimeNs;
         {
             std::lock_guard<std::mutex> g(g_async.mtx);
+            if (resumed) {
+                minimumWakeSeq = g_async.seq.load(std::memory_order_relaxed) + (g_async.pendingHave ? 2 : 1);
+                LOGI("[stereo] headset resumed: waiting for a new stereo frame");
+            }
             if (g_async.deferred && AsyncPromoteLocked(vr)) g_async.promotedByXr.fetch_add(1, std::memory_order_relaxed);
+            const uint64_t s = g_async.seq.load(std::memory_order_relaxed);
+            const bool waitingForWakeFrame = s < minimumWakeSeq;
             VRSubmitLayer layer;
-            if (fi.shouldRender && g_async.have) {
+            if (!waitingForWakeFrame && g_async.have) {
                 layer = g_async.layer;
                 g_async.layer.hudRecenter = false;   // one-shot: the first submit carries it
             }
-            const uint64_t s = g_async.seq.load(std::memory_order_relaxed);
-            (s != lastSeq ? g_async.fresh : g_async.repeats).fetch_add(1, std::memory_order_relaxed);
-            lastSeq = s;
+            if (waitingForWakeFrame) {
+                layer.gpuComplete = true;
+            } else {
+                (s != lastSeq ? g_async.fresh : g_async.repeats).fetch_add(1, std::memory_order_relaxed);
+                lastSeq = s;
+            }
             stereo = layer.projectionValid;
             ok = vr->EndFrame(layer);
-            g_async.shownSeq.store(s, std::memory_order_release);
+            if (ok && !waitingForWakeFrame) g_async.shownSeq.store(s, std::memory_order_release);
         }
         if (!ok) g_submitFails.fetch_add(1, std::memory_order_relaxed);
         else {
@@ -1128,7 +1155,26 @@ void ReplayPresentAsync(IVRBackend* vr, const Dx12Frame& f, const BlitParams& bp
     const double t0 = NowMs();
     VRFrameInfo fi;
     if (!AsyncFrameInfo(fi)) return;   // the XR thread has not had its first frame yet
-    PublishEyeRequest(vr, f, fi);      // the eye geometry the next engine frame latches
+    static uint64_t wakeSeen = 0; // only the present thread updates the reports it consumes
+    const uint64_t wake = g_replayWakeSerial.load(std::memory_order_acquire);
+    if (wake != wakeSeen) {
+        std::lock_guard<std::mutex> lock(g_batonMtx);
+        const int discarded = g_repCount;
+        g_firstReplayReport = g_reqPair + 1;
+        g_reqActive = false;
+        g_repHead = g_repCount = 0;
+        g_lastPoppedValid[0] = g_lastPoppedValid[1] = false;
+        g_submitValid[0] = g_submitValid[1] = false;
+        wakeSeen = wake;
+        LOGI("[wake pose] restarted stereo camera reports at pair %llu (discarded %d)",
+             (unsigned long long)g_firstReplayReport, discarded);
+    }
+    if (fi.shouldRender)
+        PublishEyeRequest(vr, f, fi);
+    else {
+        std::lock_guard<std::mutex> lock(g_batonMtx);
+        g_reqActive = false;
+    }
     StereoEyeReport rep;
     const bool haveRep = fi.shouldRender && PopReportForEye(0, rep);
     // Deferred publishing: the previous present's frame is released (shown) before this one acquires anything.
