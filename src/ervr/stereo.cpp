@@ -22,6 +22,9 @@ namespace {
 
 std::mutex     g_mtx;          // serialises present against device-loss teardown
 Dx12Blitter    g_blit;
+Dx12Blitter    g_desktopBlit;
+ID3D12Resource* g_desktopEye = nullptr;
+bool           g_desktopEyeReady = false;
 bool           g_bound = false;
 ID3D12Device*  g_boundDevice = nullptr;
 
@@ -235,6 +238,9 @@ Crop SnapCropToPixels(const Crop& c, const FrameTans& ft, uint32_t srcW, uint32_
 // Tear down GPU-side state. Caller holds g_mtx.
 void ReleaseLocked() {
     FramePumpSetGpuQueue(nullptr);
+    g_desktopBlit.Release();
+    if (g_desktopEye) { g_desktopEye->Release(); g_desktopEye = nullptr; }
+    g_desktopEyeReady = false;
     g_blit.Release();
     OverlayLayersReleaseGpu();
     g_bound = false;
@@ -698,6 +704,45 @@ bool StereoFadeGuardActive() { return g_fadeGuard.load(std::memory_order_relaxed
 
 float StereoHmdFrameAspect() { return g_hmdFrameAspect.load(std::memory_order_relaxed); }
 
+void SaveDesktopEye(const Dx12Frame& f) {
+    if (!Cfg().vrMirrorWindow || !g_desktopBlit.Ensure(f.device)) return;
+    D3D12_RESOURCE_DESC desc = f.backBuffer->GetDesc();
+    if (g_desktopEye) {
+        const D3D12_RESOURCE_DESC cached = g_desktopEye->GetDesc();
+        if (cached.Width != desc.Width || cached.Height != desc.Height || cached.Format != desc.Format) {
+            g_desktopBlit.WaitIdle();
+            g_desktopEye->Release();
+            g_desktopEye = nullptr;
+        }
+    }
+    if (!g_desktopEye) {
+        D3D12_HEAP_PROPERTIES heap{};
+        heap.Type = D3D12_HEAP_TYPE_DEFAULT;
+        heap.CreationNodeMask = heap.VisibleNodeMask = 1;
+        desc.Flags = D3D12_RESOURCE_FLAG_NONE;
+        if (FAILED(f.device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
+                D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&g_desktopEye)))) return;
+    }
+    g_desktopEyeReady = g_desktopBlit.Copy(f.queue, f.backBuffer, D3D12_RESOURCE_STATE_PRESENT,
+                                           g_desktopEye, D3D12_RESOURCE_STATE_COMMON);
+}
+
+void PresentDesktopEye(const Dx12Frame& f, bool didStereo) {
+    if (g_desktopEyeReady && didStereo && Cfg().vrMirrorWindow) {
+        const D3D12_RESOURCE_DESC saved = g_desktopEye->GetDesc();
+        const D3D12_RESOURCE_DESC current = f.backBuffer->GetDesc();
+        // The headset has already copied both eyes. Present the first eye twice to the desktop.
+        if (saved.Width == current.Width && saved.Height == current.Height && saved.Format == current.Format &&
+            g_desktopBlit.Copy(f.queue, g_desktopEye, D3D12_RESOURCE_STATE_COMMON,
+                              f.backBuffer, D3D12_RESOURCE_STATE_PRESENT)) {
+            static bool logged = false;
+            if (!logged) LOGI("[stereo] desktop mirror uses the first eye of each completed stereo pair");
+            logged = true;
+        }
+    }
+    g_desktopEyeReady = false;
+}
+
 void FullPresent(IVRBackend* vr, const Dx12Frame& f, const BlitParams& bp) {
     // [VR] FadeGuard, DEFAULT OFF: the luma readback inside the present event is the
     // D3D12Core+0x11f85 crash (2026-08-21: 100% VR startup crash ~3 s in). See config.h.
@@ -753,6 +798,7 @@ void FullPresent(IVRBackend* vr, const Dx12Frame& f, const BlitParams& bp) {
             leftBlitted = BlitEyeFromReport(vr, f, bp, rep);
         if (leftBlitted) {
             // The pair completes at pass 2's present; hold the XR frame open until then.
+            SaveDesktopEye(f);
             g_frameOpen = true;
         } else {
             // Mono frame (menu, loading, warm-up): begin-blit-end within THIS present,
@@ -830,6 +876,7 @@ void FullPresent(IVRBackend* vr, const Dx12Frame& f, const BlitParams& bp) {
                 HudNoteStereoFrame();
             }
         }
+        PresentDesktopEye(f, didStereo);
         g_frameOpen = false;
     }
     g_lastSubmitMs.store((float)(NowMs() - t0), std::memory_order_relaxed);
@@ -1069,8 +1116,10 @@ void FullPresentAsync(IVRBackend* vr, const Dx12Frame& f, const BlitParams& bp) 
         StereoEyeReport rep;
         bool leftBlitted = false;
         if (fi.shouldRender && PopReportForEye(0, rep)) leftBlitted = BlitEyeFromReport(vr, f, bp, rep, true);
-        if (leftBlitted) g_frameOpen = true;
-        else AsyncPublishFlat(vr, f, bp, fi.shouldRender);
+        if (leftBlitted) {
+            SaveDesktopEye(f);
+            g_frameOpen = true;
+        } else AsyncPublishFlat(vr, f, bp, fi.shouldRender);
     } else {
         if (!g_frameOpen) {
             if (lag == 1) {
@@ -1118,6 +1167,7 @@ void FullPresentAsync(IVRBackend* vr, const Dx12Frame& f, const BlitParams& bp) 
             g_async.seq.fetch_add(1, std::memory_order_relaxed);
         }
         if (didStereo) HudNoteStereoFrame();
+        PresentDesktopEye(f, didStereo);
     }
     g_lastSubmitMs.store((float)(NowMs() - t0), std::memory_order_relaxed);
 }
