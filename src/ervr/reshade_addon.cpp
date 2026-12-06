@@ -2,6 +2,7 @@
 #include "config.h"
 #include "dx12_blit.h"
 #include "frame_probe.h"
+#include "game_er.h"
 #include "hud.h"
 #include "patches_er.h"
 #include "replay_stereo.h"
@@ -10,7 +11,11 @@
 #include "log.h"
 #include <string>
 #include <windows.h>
+#include <windowsx.h>
+#include <cmath>
+#include <cstring>
 #include <d3d12.h>
+#include <dxgi1_4.h>
 #include <atomic>
 #include <cstdio>
 #include <mutex>
@@ -180,6 +185,170 @@ void OnDestroySwapchain(reshade::api::swapchain* sc, bool resize) {
 
 // The render thread. ReShade hands us the queue it is presenting on - exactly the queue
 // OpenXR must be bound to - so there is no queue-guessing heuristic to get wrong.
+std::atomic<HWND> g_desktopWindow{nullptr};
+std::atomic<WNDPROC> g_gameWindowProc{nullptr};
+
+struct DesktopInputScale { float x, y; };
+// Pack the two scale floats into one atomic publication. The image fit is centered.
+std::atomic<uint64_t> g_desktopInputScale{0};
+decltype(&ScreenToClient) g_gameScreenToClient = nullptr;
+
+void PublishDesktopInputScale(float x, float y) {
+    DesktopInputScale scale{x, y};
+    uint64_t packed;
+    static_assert(sizeof(scale) == sizeof(packed));
+    std::memcpy(&packed, &scale, sizeof(packed));
+    g_desktopInputScale.store(packed, std::memory_order_release);
+}
+
+void MapDesktopInput(HWND hwnd, POINT& point) {
+    const uint64_t packed = g_desktopInputScale.load(std::memory_order_acquire);
+    if (!packed || hwnd != g_desktopWindow.load(std::memory_order_relaxed)) return;
+    DesktopInputScale scale{};
+    std::memcpy(&scale, &packed, sizeof(scale));
+    if (scale.x == 1.f && scale.y == 1.f) return;
+    RECT client{};
+    if (!GetClientRect(hwnd, &client)) return;
+    const float cx = client.right * 0.5f, cy = client.bottom * 0.5f;
+    point.x = std::lround(cx + (point.x - cx) * scale.x);
+    point.y = std::lround(cy + (point.y - cy) * scale.y);
+}
+
+BOOL WINAPI DesktopScreenToClient(HWND hwnd, LPPOINT point) {
+    const BOOL ok = g_gameScreenToClient(hwnd, point);
+    if (ok && point) MapDesktopInput(hwnd, *point);
+    return ok;
+}
+
+void InstallDesktopMouseImport() {
+    if (g_gameScreenToClient) return;
+    auto* base = reinterpret_cast<uint8_t*>(GetModuleHandleW(nullptr));
+    const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
+    const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS*>(base + dos->e_lfanew);
+    const auto& dir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
+    if (!dir.VirtualAddress) return;
+    for (auto* imp = reinterpret_cast<const IMAGE_IMPORT_DESCRIPTOR*>(base + dir.VirtualAddress); imp->Name; ++imp) {
+        const char* dll = reinterpret_cast<const char*>(base + imp->Name);
+        if (_stricmp(dll, "user32.dll") != 0 || !imp->OriginalFirstThunk) continue;
+        auto* name = reinterpret_cast<const IMAGE_THUNK_DATA*>(base + imp->OriginalFirstThunk);
+        auto* slot = reinterpret_cast<IMAGE_THUNK_DATA*>(base + imp->FirstThunk);
+        for (; name->u1.AddressOfData; ++name, ++slot) {
+            if (IMAGE_SNAP_BY_ORDINAL(name->u1.Ordinal)) continue;
+            const auto* entry = reinterpret_cast<const IMAGE_IMPORT_BY_NAME*>(base + name->u1.AddressOfData);
+            if (std::strcmp(reinterpret_cast<const char*>(entry->Name), "ScreenToClient") != 0) continue;
+            DWORD old;
+            if (!VirtualProtect(&slot->u1.Function, sizeof(slot->u1.Function), PAGE_READWRITE, &old)) return;
+            g_gameScreenToClient = reinterpret_cast<decltype(g_gameScreenToClient)>(slot->u1.Function);
+            InterlockedExchangePointer(reinterpret_cast<void* volatile*>(&slot->u1.Function),
+                                       reinterpret_cast<void*>(DesktopScreenToClient));
+            VirtualProtect(&slot->u1.Function, sizeof(slot->u1.Function), old, &old);
+            LOGI("[desktop] mapped the game's ScreenToClient import to the fitted image");
+            return;
+        }
+    }
+}
+
+// These flags belong to the window thread. Keep the game's startup and settings
+// resizes intact, but let DXGI scale the existing buffer for user window resizes.
+LRESULT CALLBACK DesktopWindowProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    const WNDPROC gameProc = g_gameWindowProc.load();
+    static thread_local bool sizing = false;
+    if (msg == WM_SETCURSOR && reinterpret_cast<HWND>(wp) == hwnd && LOWORD(lp) != HTCLIENT)
+        return DefWindowProcW(hwnd, msg, wp, lp);
+    const UINT command = msg == WM_SYSCOMMAND ? static_cast<UINT>(wp & 0xfff0) : 0;
+    if (command == SC_MAXIMIZE || (command == SC_RESTORE && IsZoomed(hwnd))) {
+        const bool wasSizing = sizing;
+        sizing = true;
+        const LRESULT result = DefWindowProcW(hwnd, msg, wp, lp);
+        sizing = wasSizing;
+        return result;
+    }
+    if (msg == WM_ENTERSIZEMOVE) sizing = true;
+    if (msg == WM_EXITSIZEMOVE) sizing = false;
+    if (msg == WM_SIZE && sizing && wp != SIZE_MINIMIZED) {
+        LOGI("[desktop] client %ux%u, render buffer stays %ux%u",
+             (unsigned)LOWORD(lp), (unsigned)HIWORD(lp), g_width.load(), g_height.load());
+        return 0;
+    }
+    if (msg == WM_NCDESTROY) {
+        if (reinterpret_cast<WNDPROC>(GetWindowLongPtrW(hwnd, GWLP_WNDPROC)) == DesktopWindowProc)
+            SetWindowLongPtrW(hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(gameProc));
+        g_desktopWindow.store(nullptr);
+        g_desktopInputScale.store(0, std::memory_order_release);
+    }
+    // Client messages carry a position. Wheel and non-client messages use
+    // screen coordinates and must reach Windows in their original form.
+    if (msg >= WM_MOUSEMOVE && msg <= WM_MBUTTONDBLCLK ||
+        msg >= WM_XBUTTONDOWN && msg <= WM_XBUTTONDBLCLK) {
+        POINT point{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+        MapDesktopInput(hwnd, point);
+        lp = MAKELPARAM(point.x, point.y);
+    }
+    return CallWindowProcW(gameProc, hwnd, msg, wp, lp);
+}
+
+void EnableDesktopWindowSizing(reshade::api::swapchain* sc) {
+    if (g_desktopWindow.load(std::memory_order_relaxed) || Cfg().vrStereoMode == "off") return;
+    const HWND hwnd = static_cast<HWND>(sc->get_hwnd());
+    if (!hwnd || hwnd != GetAncestor(hwnd, GA_ROOT) || !IsWindowVisible(hwnd)) return;
+    const LONG_PTR style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+    if (!(style & WS_CAPTION) || !IsWindowUnicode(hwnd)) return;
+    auto* native = reinterpret_cast<IDXGISwapChain3*>(sc->get_native());
+    DXGI_SWAP_CHAIN_DESC1 desc{};
+    if (!native || FAILED(native->GetDesc1(&desc)) || desc.Scaling != DXGI_SCALING_STRETCH) return;
+    const auto gameProc = reinterpret_cast<WNDPROC>(GetWindowLongPtrW(hwnd, GWLP_WNDPROC));
+    if (!gameProc) return;
+    g_gameWindowProc.store(gameProc);
+    if (!SetWindowLongPtrW(hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(DesktopWindowProc))) return;
+    g_desktopWindow.store(hwnd);
+    InstallDesktopMouseImport();
+    SetWindowLongPtrW(hwnd, GWL_STYLE, style | WS_THICKFRAME | WS_MAXIMIZEBOX | WS_SYSMENU);
+    SetWindowPos(hwnd, nullptr, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE |
+                 SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_ASYNCWINDOWPOS);
+    LOGI("[desktop] enabled resize and maximize with DXGI stretch");
+}
+Dx12Blitter g_desktopFit;
+
+void FitDesktopFrame(reshade::api::swapchain* sc, const Dx12Frame& frame) {
+    const HWND hwnd = g_desktopWindow.load(std::memory_order_relaxed);
+    if (!hwnd || hwnd != sc->get_hwnd() || IsIconic(hwnd)) return;
+
+    RECT client{};
+    if (!GetClientRect(hwnd, &client) || client.right <= 0 || client.bottom <= 0) return;
+
+    // DXGI stretches the back buffer to the client. Pre-fit the image in the opposite
+    // direction so the final displayed image keeps its proportions with black bars.
+    // The game's front end lays out its title image in a centered 16:9 region
+    // even when VR renders to a taller buffer. Fit that region before a save is
+    // loaded, rather than shrinking the entire frame with its unused margins.
+    constexpr float titleAspect = 16.f / 9.f;
+    const float frameAspect = float(frame.width) / frame.height;
+    const float menuRegionHeight = !GameERPlayerActive() && frameAspect < titleAspect
+                                 ? frameAspect / titleAspect : 1.f;
+    const float aspectRatio = (float(client.right) * menuRegionHeight) /
+                              (float(client.bottom) * frameAspect);
+    if (menuRegionHeight == 1.f && aspectRatio > 0.999f && aspectRatio < 1.001f) {
+        PublishDesktopInputScale(1.f, 1.f);
+        return;
+    }
+    if (!g_desktopFit.Ensure(frame.device)) return;
+
+    BlitParams fit;
+    fit.dstFormat = frame.format;
+    fit.blackOutsideSource = true;
+    fit.uvScaleX = aspectRatio > 1.f ? aspectRatio : 1.f;
+    fit.uvScaleY = menuRegionHeight * (aspectRatio < 1.f ? 1.f / aspectRatio : 1.f);
+    fit.uvOffsetX = (1.f - fit.uvScaleX) * 0.5f;
+    fit.uvOffsetY = (1.f - fit.uvScaleY) * 0.5f;
+    // The blitter stages the source before writing into it. Run after the eye and HUD
+    // work so the fit applies only to the desktop image, including its restored HUD.
+    if (g_desktopFit.Copy(frame.queue, frame.backBuffer, D3D12_RESOURCE_STATE_PRESENT,
+                          frame.backBuffer, D3D12_RESOURCE_STATE_PRESENT, fit))
+        PublishDesktopInputScale(fit.uvScaleX, fit.uvScaleY);
+    else
+        PublishDesktopInputScale(1.f, 1.f);
+}
+
 void OnPresent(reshade::api::command_queue* queue, reshade::api::swapchain* sc,
                const reshade::api::rect*, const reshade::api::rect*, uint32_t, const reshade::api::rect*) {
     reshade::api::device* dev = sc->get_device();
@@ -191,6 +360,7 @@ void OnPresent(reshade::api::command_queue* queue, reshade::api::swapchain* sc,
         g_isD3D12.store(true);
         LOGI("[reshade] D3D12 detected at present (init_device was missed - registered mid-run)");
     }
+    EnableDesktopWindowSizing(sc);
     PresentEventClock clock;
 
     Dx12Frame f;
@@ -264,6 +434,7 @@ void OnPresent(reshade::api::command_queue* queue, reshade::api::swapchain* sc,
     // stale image. Cheap no-op when the HUD layer is off.
     HudOnPresent(sc);
     ReplayStereoPresentEnd(f);   // single-frame stereo: a frame the stereo layer did not replay is released
+    FitDesktopFrame(sc, f);
     // The present scope stays open until finish_present: ReShade's own work and the real Present follow.
 }
 

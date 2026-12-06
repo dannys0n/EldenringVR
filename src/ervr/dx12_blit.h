@@ -63,12 +63,14 @@ struct BlitParams {
     // (ONE, INV_SRC_ALPHA), instead of overwriting it. Used by [HUD] MirrorPanel to draw
     // the reconstructed panel onto the game's own frame exactly as the compositor would.
     bool  blendOver = false;
+    // Draw black where the sampling rectangle extends beyond the source.
+    bool  blackOutsideSource = false;
     // Alpha::Dual only: the same image captured over a white clear. Must match `src` in
     // size and format, and is assumed to be in the same resource state.
     ID3D12Resource* src2 = nullptr;
     bool  Identity() const {
         return !linearizeSrc && alphaMode == Alpha::Opaque && alphaScale == 1.f && !src2 &&
-               !blendOver &&
+               !blendOver && !blackOutsideSource &&
                uvScaleX == 1.f && uvScaleY == 1.f && uvOffsetX == 0.f && uvOffsetY == 0.f;
     }
 };
