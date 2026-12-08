@@ -1,4 +1,5 @@
-﻿#include "stereo.h"
+#include "stereo.h"
+#include "amd_framegen_probe.h"
 #include "debug_keys.h"
 #include "dx12_blit.h"
 #include "frame_probe.h"
@@ -246,6 +247,7 @@ Crop SnapCropToPixels(const Crop& c, const FrameTans& ft, uint32_t srcW, uint32_
 
 // Tear down GPU-side state. Caller holds g_mtx.
 void ReleaseLocked() {
+    AmdFrameGenProbeRelease();
     FramePumpSetGpuQueue(nullptr);
     g_desktopBlit.Release();
     if (g_desktopEye) { g_desktopEye->Release(); g_desktopEye = nullptr; }
@@ -1407,14 +1409,19 @@ void ReplayPresentAsync(IVRBackend* vr, const Dx12Frame& f, const BlitParams& bp
         if (g_async.deferred) ReplayShowFlat(vr, f, bp, true, "the left eye's blit failed");
         return;
     }
+    const bool amdProbeLeft = AmdFrameGenProbeLeft(f);
     const double replayStart = NowMs();
     StereoEyeReport right = rep;
     right.eye = 1;
     BlitParams warp = bp;
     const bool wantsReconstruction = ReplayStereoPrepareReconstructedEye(f, rep.fovY, warp);
     const bool reconstructed = wantsReconstruction && BlitEyeFromReport(vr, f, warp, right, true, &rightTiming);
+    bool realReplay = false;
     if (reconstructed) ReplayStereoPresentEnd(f); // retire the captured lists and release the game's signals
-    else if (!ReplayStereoSubmitSecondEye(f)) g_replayDropped.fetch_add(1, std::memory_order_relaxed);
+    else {
+        realReplay = ReplayStereoSubmitSecondEye(f);
+        if (!realReplay) g_replayDropped.fetch_add(1, std::memory_order_relaxed);
+    }
     const double rightStart = reconstructed ? replayStart : NowMs();
     if (!reconstructed) BlitEyeFromReport(vr, f, bp, right, true, &rightTiming);
     static unsigned warped = 0, replayed = 0;
@@ -1493,6 +1500,10 @@ void ReplayPresentAsync(IVRBackend* vr, const Dx12Frame& f, const BlitParams& bp
             LOGI("[stereo] replay: stereo pairs resume after %llu ms on the big screen", g_lastReplayPair - g_replayFlatSince);
         }
     }
+    float amdFovY = rep.fovY;
+    if (Cfg().vrFovAxis == "horizontal" && f.width && f.height)
+        amdFovY = 2.f * std::atan(std::tan(amdFovY * 0.5f) * float(f.height) / float(f.width));
+    AmdFrameGenProbeRight(f, amdProbeLeft, didStereo && realReplay, amdFovY);
     const double paceStart = NowMs();
     g_lastSubmitMs.store((float)(paceStart - t0), std::memory_order_relaxed);
     // Pace the game to the headset: never more than one pair waiting. A game faster than the refresh would
@@ -1581,6 +1592,7 @@ void StereoOnPresent(const Dx12Frame& f) {
     if (!vr || !vr->IsReady()) return;
 
     std::lock_guard<std::mutex> g(g_mtx);
+    AmdFrameGenProbePresent(mode == StereoMode::Replay);
 
     if (!g_bound || g_boundDevice != f.device) {
         if (g_boundDevice && g_boundDevice != f.device) ReleaseLocked();
@@ -1709,8 +1721,8 @@ void StereoNoteDesktopPresent() { g_desktopPresents.fetch_add(1, std::memory_ord
 
 void StereoFpsOverlayTick(double nowSeconds) {
     static double lastSample = 0.0;
-    static uint64_t lastCount = 0, lastDesktop = 0;
-    static char lastLabel[128]{};
+    static uint64_t lastCount = 0, lastDesktop = 0, lastAmd = 0;
+    static char lastLabel[192]{};
     const StereoMode mode = static_cast<StereoMode>(g_mode.load(std::memory_order_relaxed));
     if (!Cfg().vrShowFpsOverlay || (mode != StereoMode::Full && mode != StereoMode::Replay)) {
         if (lastSample > 0.0) {
@@ -1726,7 +1738,7 @@ void StereoFpsOverlayTick(double nowSeconds) {
         Pose placement;
         placement.pos = {0.29f, -0.15f, -0.85f};
         placement.valid = true;
-        OverlayPublishPose(OverlayHeadsetFps, true, placement, 0.27f, 0.126f);
+        OverlayPublishPose(OverlayHeadsetFps, true, placement, 0.27f, 0.153f);
     } else if (lastLabel[0] != 0) {
         OverlayPublishPose(OverlayHeadsetFps, false, {}, 0.f);
         lastLabel[0] = 0;
@@ -1741,6 +1753,11 @@ void StereoFpsOverlayTick(double nowSeconds) {
     const double fps = lastSample > 0.0 ? (count - lastCount) / elapsed : 0.0;
     const uint64_t desktop = g_desktopPresents.load(std::memory_order_relaxed);
     const double desktopFps = lastSample > 0.0 ? (desktop - lastDesktop) / elapsed : 0.0;
+    const auto amd = AmdFrameGenProbeGetStats();
+    const bool amdRunning = amd.enabled && !amd.failed && mode == StereoMode::Replay;
+    const char* amdState = !amd.enabled ? "OFF" : amd.failed ? "ERROR" : amdRunning ? "ON" : "SINGLEFRAME";
+    const double amdRate = amdRunning && lastSample > 0.0 ? (amd.generatedPairs - lastAmd) / elapsed : 0.0;
+    lastAmd = amd.generatedPairs;
     lastSample = nowSeconds;
     lastCount = count;
     lastDesktop = desktop;
@@ -1752,8 +1769,9 @@ void StereoFpsOverlayTick(double nowSeconds) {
         const std::wstring file = std::wstring(temp) + L"ERVR-FPS-" + std::to_wstring(GetCurrentProcessId()) + L".txt";
         HANDLE stream = CreateFileW(file.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
         if (stream != INVALID_HANDLE_VALUE) {
-            char values[64];
-            const int length = std::snprintf(values, sizeof(values), "%.0f %.0f %.0f|%s\n", fps, desktopFps, hz, modeName);
+            char values[128];
+            const int length = std::snprintf(values, sizeof(values), "%.0f %.0f %.0f|%s|%.0f %s\n",
+                                             fps, desktopFps, hz, modeName, amdRate, amdState);
             DWORD written;
             if (length > 0 && length < sizeof(values)) WriteFile(stream, values, static_cast<DWORD>(length), &written, nullptr);
             CloseHandle(stream);
@@ -1788,16 +1806,20 @@ void StereoFpsOverlayTick(double nowSeconds) {
             CloseHandle(stream);
         }
     }
-    char label[128];
-    if (hz > 0.f) std::snprintf(label, sizeof(label), "%.0f FPS / %.0f HZ|ASW LAST ACTIVE: %s|%.0f DESKTOP PRESENTS/S|MODE: %s", fps, hz, asw, desktopFps, modeName);
-    else std::snprintf(label, sizeof(label), "%.0f FPS / -- HZ|ASW LAST ACTIVE: %s|%.0f DESKTOP PRESENTS/S|MODE: %s", fps, asw, desktopFps, modeName);
+    char refresh[24] = "--";
+    if (hz > 0.f) std::snprintf(refresh, sizeof(refresh), "%.0f", hz);
+    char label[192];
+    const char* headsetAmd = mode != StereoMode::Replay && amd.enabled && !amd.failed ? "WAIT" : amdState;
+    std::snprintf(label, sizeof(label),
+                 "%.0f FPS / %s HZ|ASW LAST ACTIVE: %s|%.0f DESKTOP PRESENTS/S|MODE: %s|AMD TEST %s %.0f GEN/S",
+                 fps, refresh, asw, desktopFps, modeName, headsetAmd, amdRate);
     if (std::strcmp(lastLabel, label) == 0) return;
     std::strcpy(lastLabel, label);
     static Canvas canvas;
     static std::vector<uint32_t> pixels;
     CanvasInit();
-    canvas.Reset(256, 120);
-    canvas.Rect(0, 0, 256, 120, Col(0x101015, 0.82f));
+    canvas.Reset(256, 144);
+    canvas.Rect(0, 0, 256, 144, Col(0x101015, 0.82f));
     const std::string_view readout(label);
     const size_t split = readout.find('|');
     const auto headset = readout.substr(0, split);
@@ -1805,11 +1827,14 @@ void StereoFpsOverlayTick(double nowSeconds) {
     const auto status = readout.substr(split + 1, endAsw - split - 1);
     const size_t endMonitor = readout.find('|', endAsw + 1);
     const auto monitor = readout.substr(endAsw + 1, endMonitor - endAsw - 1);
-    const auto test = readout.substr(endMonitor + 1);
+    const size_t endMode = readout.find('|', endMonitor + 1);
+    const auto test = readout.substr(endMonitor + 1, endMode - endMonitor - 1);
+    const auto generation = readout.substr(endMode + 1);
     CanvasText(canvas, headset, 128, 25, TextFit(headset, 22.f, 232.f), Col(0xFFFFFF, 1.f));
     CanvasText(canvas, status, 128, 50, TextFit(status, 17.f, 232.f), Col(0xDDDDDD, 1.f));
     CanvasText(canvas, monitor, 128, 74, TextFit(monitor, 17.f, 232.f), Col(0xDDDDDD, 1.f));
     CanvasText(canvas, test, 128, 100, TextFit(test, 19.f, 232.f), Col(0xFFFFFF, 1.f));
+    CanvasText(canvas, generation, 128, 124, TextFit(generation, 17.f, 232.f), Col(0xDDDDDD, 1.f));
     canvas.EncodeSrgb(pixels, 1.f);
     OverlayPublishImage(OverlayHeadsetFps, canvas.w, canvas.h, pixels);
 }

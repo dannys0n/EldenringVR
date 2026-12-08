@@ -517,8 +517,11 @@ bool g_sdLayoutsOnly = false;   // ERVR_SHADER_DUMP=layouts: root signatures onl
 
 void ShaderDumpStart() {
     wchar_t mode[16] = {};
-    if (GetEnvironmentVariableW(L"ERVR_SHADER_DUMP", mode, 16) == 0) return;
-    g_sdLayoutsOnly = _wcsicmp(mode, L"layouts") == 0;
+    const bool requested = GetEnvironmentVariableW(L"ERVR_SHADER_DUMP", mode, 16) != 0;
+    const bool guideCapture = GetPrivateProfileIntW(L"Experimental", L"ReplayFrameGenGuideCapture",
+                                                    0, Cfg().iniPath.c_str()) != 0;
+    if (!requested && !guideCapture) return;
+    g_sdLayoutsOnly = !requested || _wcsicmp(mode, L"layouts") == 0;
     std::wstring dir = Cfg().iniPath;
     const size_t sl = dir.find_last_of(L"\\/");
     dir = (sl == std::wstring::npos ? std::wstring() : dir.substr(0, sl + 1)) + L"shaderdump\\";

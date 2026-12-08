@@ -1,4 +1,4 @@
-﻿#include "replay_stereo.h"
+#include "replay_stereo.h"
 #include "dx12_blit.h"
 #include "config.h"
 #include "game_er.h"
@@ -116,8 +116,22 @@ std::unordered_map<uint64_t, CbvInfo> g_cbvAt;   // CPU descriptor handle -> CBV
 UINT g_descInc = 0;                                // CBV/SRV/UAV handle increment
 // Pass log (bench): shader and unordered views by slot too - which textures a table brings in.
 int PassLogSeconds();
-struct ViewInfo { const void* res; uint32_t fmt; uint16_t dim; char kind; };   // res: identity only, never dereferenced
-std::unordered_map<uint64_t, ViewInfo> g_viewAt;   // under g_descMtx; filled only while ERVR_PASS_LOG is set
+bool FrameGenGuideCaptureEnabled();
+struct ViewInfo {
+    const void* res;
+    DXGI_FORMAT fmt;
+    uint16_t dim;
+    char kind;
+    D3D12_RESOURCE_DESC desc;
+};
+std::unordered_map<uint64_t, ViewInfo> g_viewAt;   // under g_descMtx
+std::unordered_map<uint64_t, ViewInfo> g_targetAt;
+UINT g_targetInc = 0;
+
+ViewInfo DescribeView(ID3D12Resource* resource, DXGI_FORMAT format, uint16_t dimension, char kind) {
+    const auto desc = resource ? resource->GetDesc() : D3D12_RESOURCE_DESC{};
+    return {resource, format == DXGI_FORMAT_UNKNOWN ? desc.Format : format, dimension, kind, desc};
+}
 std::atomic<long> g_cbvCreates{0}, g_srvUavCreates{0}, g_copiesSimple{0}, g_copiesMulti{0}, g_descCopied{0};
 
 using PfnCreateCbv = void(STDMETHODCALLTYPE*)(ID3D12Device*, const D3D12_CONSTANT_BUFFER_VIEW_DESC*, D3D12_CPU_DESCRIPTOR_HANDLE);
@@ -129,6 +143,9 @@ using PfnCopySimple = void(STDMETHODCALLTYPE*)(ID3D12Device*, UINT, D3D12_CPU_DE
 PfnCreateCbv  g_origCreateCbv = nullptr;
 PfnCreateSrv  g_origCreateSrv = nullptr;
 PfnCreateUav  g_origCreateUav = nullptr;
+using PfnCreateRtv = void(STDMETHODCALLTYPE*)(ID3D12Device*, ID3D12Resource*,
+                                            const D3D12_RENDER_TARGET_VIEW_DESC*, D3D12_CPU_DESCRIPTOR_HANDLE);
+PfnCreateRtv g_origCreateRtv = nullptr;
 PfnCopyDescs  g_origCopyDescs = nullptr;
 PfnCopySimple g_origCopySimple = nullptr;
 
@@ -163,10 +180,12 @@ void STDMETHODCALLTYPE HkCreateCbv(ID3D12Device* d, const D3D12_CONSTANT_BUFFER_
         const int i = g_frameCbvN.fetch_add(1, std::memory_order_relaxed);
         if (i < kFrameCbv) g_frameCbv[i] = {desc->BufferLocation, desc->SizeInBytes, h.ptr, GetCurrentThreadId()};
     }
-    if (!Cfg().replayCensus) return;   // the slot map is census-only: ~16k views a frame through one lock is ms
+    if (!Cfg().replayCensus && !FrameGenGuideCaptureEnabled()) return;
     std::lock_guard<std::mutex> g(g_descMtx);
-    if (desc && desc->BufferLocation) g_cbvAt[h.ptr] = {desc->BufferLocation, desc->SizeInBytes};
-    else g_cbvAt.erase(h.ptr);
+    if (Cfg().replayCensus) {
+        if (desc && desc->BufferLocation) g_cbvAt[h.ptr] = {desc->BufferLocation, desc->SizeInBytes};
+        else g_cbvAt.erase(h.ptr);
+    }
     g_viewAt.erase(h.ptr);
 }
 void STDMETHODCALLTYPE HkCreateSrv(ID3D12Device* d, ID3D12Resource* r, const D3D12_SHADER_RESOURCE_VIEW_DESC* desc, D3D12_CPU_DESCRIPTOR_HANDLE h) {
@@ -174,14 +193,26 @@ void STDMETHODCALLTYPE HkCreateSrv(ID3D12Device* d, ID3D12Resource* r, const D3D
     g_srvUavCreates.fetch_add(1, std::memory_order_relaxed);
     std::lock_guard<std::mutex> g(g_descMtx);
     g_cbvAt.erase(h.ptr);
-    if (PassLogSeconds() > 0) g_viewAt[h.ptr] = {r, desc ? (uint32_t)desc->Format : 0u, desc ? (uint16_t)desc->ViewDimension : (uint16_t)0, 's'};
+    if (PassLogSeconds() > 0)
+        g_viewAt[h.ptr] = DescribeView(r, desc ? desc->Format : DXGI_FORMAT_UNKNOWN,
+                                     desc ? (uint16_t)desc->ViewDimension : 0, 's');
 }
 void STDMETHODCALLTYPE HkCreateUav(ID3D12Device* d, ID3D12Resource* r, ID3D12Resource* c, const D3D12_UNORDERED_ACCESS_VIEW_DESC* desc, D3D12_CPU_DESCRIPTOR_HANDLE h) {
     g_origCreateUav(d, r, c, desc, h);
     g_srvUavCreates.fetch_add(1, std::memory_order_relaxed);
     std::lock_guard<std::mutex> g(g_descMtx);
     g_cbvAt.erase(h.ptr);
-    if (PassLogSeconds() > 0) g_viewAt[h.ptr] = {r, desc ? (uint32_t)desc->Format : 0u, desc ? (uint16_t)desc->ViewDimension : (uint16_t)0, 'u'};
+    if (PassLogSeconds() > 0)
+        g_viewAt[h.ptr] = DescribeView(r, desc ? desc->Format : DXGI_FORMAT_UNKNOWN,
+                                     desc ? (uint16_t)desc->ViewDimension : 0, 'u');
+}
+void STDMETHODCALLTYPE HkCreateRtv(ID3D12Device* d, ID3D12Resource* r, const D3D12_RENDER_TARGET_VIEW_DESC* desc,
+                                    D3D12_CPU_DESCRIPTOR_HANDLE h) {
+    g_origCreateRtv(d, r, desc, h);
+    const auto view = DescribeView(r, desc ? desc->Format : DXGI_FORMAT_UNKNOWN,
+                                  desc ? (uint16_t)desc->ViewDimension : 0, 'r');
+    std::lock_guard<std::mutex> guard(g_descMtx);
+    g_targetAt[h.ptr] = view;
 }
 // Caller holds g_descMtx.
 void CopyRangeLocked(uint64_t dst, uint64_t src, UINT n) {
@@ -482,7 +513,7 @@ void NoteHeaps(UINT n, ID3D12DescriptorHeap* const* heaps) {
         {
             std::lock_guard<std::mutex> g(g_heapMtx);
             auto it = g_heaps.find(h);
-            if (it != g_heaps.end()) {
+            if (it != g_heaps.end() && !FrameGenGuideCaptureEnabled()) {
                 if (it->second.type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) t_viewHeap = h;
                 continue;
             }
@@ -679,7 +710,8 @@ void NotePipeline(void* pso, const D3D12_SHADER_BYTECODE* cs) {
 
 // The compute shader in a pipeline-state stream, or null (none, or a subobject this parser does not know: then the
 // pipeline only takes an older entry at its address out).
-const D3D12_SHADER_BYTECODE* StreamComputeShader(const D3D12_PIPELINE_STATE_STREAM_DESC* d) {
+const D3D12_SHADER_BYTECODE* StreamShader(const D3D12_PIPELINE_STATE_STREAM_DESC* d,
+                                         D3D12_PIPELINE_STATE_SUBOBJECT_TYPE wanted) {
     if (!d || !d->pPipelineStateSubobjectStream || !d->SizeInBytes) return nullptr;
     const auto* p = static_cast<const uint8_t*>(d->pPipelineStateSubobjectStream);
     const uint8_t* end = p + d->SizeInBytes;
@@ -714,10 +746,42 @@ const D3D12_SHADER_BYTECODE* StreamComputeShader(const D3D12_PIPELINE_STATE_STRE
         }
         const size_t inner = up(sizeof(UINT), al);
         if (p + inner + sz > end) return nullptr;
-        if (type == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CS) return reinterpret_cast<const D3D12_SHADER_BYTECODE*>(p + inner);
+        if (type == wanted) return reinterpret_cast<const D3D12_SHADER_BYTECODE*>(p + inner);
         p += up(inner + sz, alignof(void*));
     }
     return nullptr;
+}
+
+// Native PSO identities match the pointers recorded by SetPipelineState.
+void WriteFrameGenShader(void* pipeline, const D3D12_SHADER_BYTECODE* code, wchar_t stage) {
+    if (!pipeline || !code || !code->pShaderBytecode || !code->BytecodeLength) return;
+    static const std::wstring directory = [] {
+        const auto& ini = Cfg().iniPath;
+        const auto directory = ini.substr(0, ini.find_last_of(L"\\/") + 1) + L"framegen-native-shaders\\";
+        CreateDirectoryW(directory.c_str(), nullptr);
+        return directory;
+    }();
+    uint64_t hash = 14695981039346656037ull;
+    const auto* bytes = static_cast<const uint8_t*>(code->pShaderBytecode);
+    for (size_t i = 0; i < code->BytecodeLength; ++i) hash = (hash ^ bytes[i]) * 1099511628211ull;
+    static std::mutex mutex;
+    std::lock_guard<std::mutex> guard(mutex);
+    static FILE* const manifest = _wfopen((directory + L"pipelines.csv").c_str(), L"w");
+    if (!manifest) return;
+    static std::unordered_set<std::wstring> saved;
+    wchar_t filename[40];
+    swprintf_s(filename, L"%016llx.%lss", (unsigned long long)hash, stage == L'p' ? L"p" : L"c");
+    if (!saved.count(filename)) {
+        FILE* file = _wfopen((directory + filename).c_str(), L"wb");
+        if (!file) return;
+        const size_t written = fwrite(bytes, 1, code->BytecodeLength, file);
+        const int closed = fclose(file);
+        if (written != code->BytecodeLength || closed != 0) return;
+        saved.insert(filename);
+    }
+    fprintf(manifest, "%llx,%c,%016llx,%zu\n", (unsigned long long)(uintptr_t)pipeline,
+            (char)stage, (unsigned long long)hash, code->BytecodeLength);
+    fflush(manifest);
 }
 
 using PfnCreateGfxPso = HRESULT(STDMETHODCALLTYPE*)(ID3D12Device*, const D3D12_GRAPHICS_PIPELINE_STATE_DESC*, REFIID, void**);
@@ -735,35 +799,61 @@ PfnLoadStreamPso g_origLoadStreamPso = nullptr;
 
 HRESULT STDMETHODCALLTYPE HkCreateGfxPso(ID3D12Device* d, const D3D12_GRAPHICS_PIPELINE_STATE_DESC* desc, REFIID riid, void** pp) {
     const HRESULT hr = g_origCreateGfxPso(d, desc, riid, pp);
-    if (SUCCEEDED(hr) && pp) NotePipeline(*pp, nullptr);
+    if (SUCCEEDED(hr) && pp) {
+        NotePipeline(*pp, nullptr);
+        if (FrameGenGuideCaptureEnabled() && desc) WriteFrameGenShader(*pp, &desc->PS, L'p');
+    }
     return hr;
 }
 HRESULT STDMETHODCALLTYPE HkCreateCsPso(ID3D12Device* d, const D3D12_COMPUTE_PIPELINE_STATE_DESC* desc, REFIID riid, void** pp) {
     const HRESULT hr = g_origCreateCsPso(d, desc, riid, pp);
-    if (SUCCEEDED(hr) && pp) NotePipeline(*pp, desc ? &desc->CS : nullptr);
+    if (SUCCEEDED(hr) && pp) {
+        NotePipeline(*pp, desc ? &desc->CS : nullptr);
+        if (FrameGenGuideCaptureEnabled() && desc) WriteFrameGenShader(*pp, &desc->CS, L'c');
+    }
     return hr;
 }
 HRESULT STDMETHODCALLTYPE HkCreateStreamPso(ID3D12Device2* d, const D3D12_PIPELINE_STATE_STREAM_DESC* desc, REFIID riid, void** pp) {
     const HRESULT hr = g_origCreateStreamPso(d, desc, riid, pp);
-    if (SUCCEEDED(hr) && pp) NotePipeline(*pp, StreamComputeShader(desc));
+    if (SUCCEEDED(hr) && pp) {
+        const auto* cs = StreamShader(desc, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CS);
+        NotePipeline(*pp, cs);
+        if (FrameGenGuideCaptureEnabled()) {
+            WriteFrameGenShader(*pp, cs, L'c');
+            WriteFrameGenShader(*pp, StreamShader(desc, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS), L'p');
+        }
+    }
     return hr;
 }
 HRESULT STDMETHODCALLTYPE HkLoadGfxPso(ID3D12PipelineLibrary* l, LPCWSTR name, const D3D12_GRAPHICS_PIPELINE_STATE_DESC* desc,
                                        REFIID riid, void** pp) {
     const HRESULT hr = g_origLoadGfxPso(l, name, desc, riid, pp);
-    if (SUCCEEDED(hr) && pp) NotePipeline(*pp, nullptr);
+    if (SUCCEEDED(hr) && pp) {
+        NotePipeline(*pp, nullptr);
+        if (FrameGenGuideCaptureEnabled() && desc) WriteFrameGenShader(*pp, &desc->PS, L'p');
+    }
     return hr;
 }
 HRESULT STDMETHODCALLTYPE HkLoadCsPso(ID3D12PipelineLibrary* l, LPCWSTR name, const D3D12_COMPUTE_PIPELINE_STATE_DESC* desc,
                                       REFIID riid, void** pp) {
     const HRESULT hr = g_origLoadCsPso(l, name, desc, riid, pp);
-    if (SUCCEEDED(hr) && pp) NotePipeline(*pp, desc ? &desc->CS : nullptr);
+    if (SUCCEEDED(hr) && pp) {
+        NotePipeline(*pp, desc ? &desc->CS : nullptr);
+        if (FrameGenGuideCaptureEnabled() && desc) WriteFrameGenShader(*pp, &desc->CS, L'c');
+    }
     return hr;
 }
 HRESULT STDMETHODCALLTYPE HkLoadStreamPso(ID3D12PipelineLibrary1* l, LPCWSTR name, const D3D12_PIPELINE_STATE_STREAM_DESC* desc,
                                           REFIID riid, void** pp) {
     const HRESULT hr = g_origLoadStreamPso(l, name, desc, riid, pp);
-    if (SUCCEEDED(hr) && pp) NotePipeline(*pp, StreamComputeShader(desc));
+    if (SUCCEEDED(hr) && pp) {
+        const auto* cs = StreamShader(desc, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CS);
+        NotePipeline(*pp, cs);
+        if (FrameGenGuideCaptureEnabled()) {
+            WriteFrameGenShader(*pp, cs, L'c');
+            WriteFrameGenShader(*pp, StreamShader(desc, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS), L'p');
+        }
+    }
     return hr;
 }
 
@@ -782,8 +872,11 @@ void InstallPipelineHooks(ID3D12Device* d) {
         if (!p.empty()) g_oncePatterns.push_back(p);
         at = comma + 1;
     }
-    if (g_oncePatterns.empty()) { LOGI("[replay] ReplaySimulateOnce is empty: the replay runs the GPU particle simulation again"); return; }
-    g_simOnce = true;
+    if (g_oncePatterns.empty() && !FrameGenGuideCaptureEnabled()) {
+        LOGI("[replay] ReplaySimulateOnce is empty: the replay runs the GPU particle simulation again");
+        return;
+    }
+    g_simOnce = !g_oncePatterns.empty();
     HookSlot(d, 10, (void*)&HkCreateGfxPso, (void**)&g_origCreateGfxPso, "ID3D12Device::CreateGraphicsPipelineState");
     HookSlot(d, 11, (void*)&HkCreateCsPso, (void**)&g_origCreateCsPso, "ID3D12Device::CreateComputePipelineState");
     ID3D12Device2* d2 = nullptr;
@@ -812,7 +905,10 @@ void InstallPipelineHooks(ID3D12Device* d) {
     }
     std::string list;
     for (const std::string& p : g_oncePatterns) list += (list.empty() ? "" : ", ") + p;
-    LOGI("[replay] GPU particle simulation runs once a frame: compute shaders named %s are left out of the replay", list.c_str());
+    if (g_simOnce)
+        LOGI("[replay] GPU particle simulation runs once a frame: compute shaders named %s are left out of the replay", list.c_str());
+    if (FrameGenGuideCaptureEnabled())
+        LOGI("[framegen] native shader capture armed for direct, stream and cached pipelines");
 }
 
 // Per DSV handle, lock-free (recording threads): draws and clears, and in how many frames (presents) each happened.
@@ -900,6 +996,7 @@ struct TracedDepthTransition {
     ComPtr<ID3D12Resource> resource;
     D3D12_RESOURCE_STATES after;
     bool split;
+    D3D12_RESOURCE_STATES before{};
 };
 struct PassEv {
     char kind;
@@ -913,6 +1010,30 @@ bool ReconstructionCaptureEnabled() {
     return enabled;
 }
 TracedDepthTransition g_reconstructionDepth{};
+std::vector<TracedDepthTransition> g_frameGenGuideCandidates;
+
+bool FrameGenGuideCaptureEnabled() {
+    static const bool enabled = GetPrivateProfileIntW(L"Experimental", L"ReplayFrameGenGuideCapture",
+                                                     0, Cfg().iniPath.c_str()) != 0;
+    return enabled;
+}
+
+bool IsMotionCandidateFormat(DXGI_FORMAT format) {
+    switch (format) {
+    case DXGI_FORMAT_R8G8_TYPELESS:
+    case DXGI_FORMAT_R8G8_UNORM:
+    case DXGI_FORMAT_R8G8_SNORM:
+    case DXGI_FORMAT_R16G16_FLOAT:
+    case DXGI_FORMAT_R16G16_TYPELESS:
+    case DXGI_FORMAT_R16G16_SNORM:
+    case DXGI_FORMAT_R16G16_UNORM:
+    case DXGI_FORMAT_R32G32_FLOAT:
+    case DXGI_FORMAT_R32G32_TYPELESS:
+        return true;
+    default:
+        return false;
+    }
+}
 
 // Only the resource picked by the one-shot geometry capture is tracked. Commands
 // are folded in queue submission order, and each present consumes fresh evidence.
@@ -968,6 +1089,11 @@ std::mutex g_passMtx;
 std::unordered_map<ID3D12GraphicsCommandList*, std::vector<PassEv>> g_passOf;   // game list -> its calls since its reset
 struct PassList { ID3D12GraphicsCommandList* list; std::vector<PassEv> ev; bool recorded; };
 std::vector<PassList> g_passFrame;   // the collected frame, in submission order
+std::vector<PassList> g_pendingGuideTrace;
+unsigned g_guideAttempts = 0;
+ULONGLONG g_guideRetryAfter = 0;
+constexpr unsigned kGuideAttempts = 8;
+constexpr int kGuideReplayPending = 4;
 
 int PassLogSeconds() {
     static const int s = [] {
@@ -1003,34 +1129,50 @@ void PassSubmitted(UINT n, ID3D12CommandList* const* lists) {
         if (it != g_passOf.end()) it->second.clear();
     }
 }
-// A descriptor table's first 16 slots: the constant views in them ("slot:va:size;"), from the census slot map.
+void AppendPassView(std::string& text, UINT slot, const ViewInfo& view) {
+    char item[128];
+    snprintf(item, sizeof(item), "%u:%c:%llx:f%u:d%u:%llux%u:rf%u;", slot, view.kind,
+             (unsigned long long)view.res, (unsigned)view.fmt, view.dim, (unsigned long long)view.desc.Width,
+             view.desc.Height, (unsigned)view.desc.Format);
+    text += item;
+}
+
+// A bounded descriptor snapshot. Root-layout ranges determine where each table ends.
 std::string PassTableViews(D3D12_GPU_DESCRIPTOR_HANDLE h) {
     HeapInfo hi{};
     {
         std::lock_guard<std::mutex> g(g_heapMtx);
-        auto it = g_heaps.find(t_viewHeap);
-        if (it == g_heaps.end()) return "?heap";
-        hi = it->second;
+        const auto covers = [&](const HeapInfo& heap) {
+            return heap.type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV && heap.gpu && g_descInc &&
+                   h.ptr >= heap.gpu && h.ptr - heap.gpu < uint64_t(heap.num) * g_descInc;
+        };
+        const auto current = g_heaps.find(t_viewHeap);
+        if (current != g_heaps.end() && covers(current->second)) {
+            hi = current->second;
+        } else if (FrameGenGuideCaptureEnabled()) {
+            for (const auto& entry : g_heaps) {
+                if (covers(entry.second)) { hi = entry.second; break; }
+            }
+        }
     }
     if (!hi.gpu || !g_descInc || h.ptr < hi.gpu || h.ptr >= hi.gpu + (uint64_t)hi.num * g_descInc) return "?range";
     const uint64_t cpu = hi.cpu + (h.ptr - hi.gpu);
     std::string s;
     std::lock_guard<std::mutex> g(g_descMtx);
-    for (int k = 0; k < 24; ++k) {
+    const UINT remaining = hi.num - static_cast<UINT>((h.ptr - hi.gpu) / g_descInc);
+    const UINT count = std::min(remaining, FrameGenGuideCaptureEnabled() ? 64u : 24u);
+    for (UINT k = 0; k < count; ++k) {
         const uint64_t at = cpu + (uint64_t)k * g_descInc;
         char b[80];
         auto it = g_cbvAt.find(at);
         if (it != g_cbvAt.end()) {
-            snprintf(b, sizeof(b), "%d:c:%llx:%u;", k, (unsigned long long)it->second.va, it->second.size);
+            snprintf(b, sizeof(b), "%u:c:%llx:%u;", k, (unsigned long long)it->second.va, it->second.size);
             s += b;
             continue;
         }
         auto v = g_viewAt.find(at);
-        if (v != g_viewAt.end()) {
-            snprintf(b, sizeof(b), "%d:%c:%llx:f%u:d%u;", k, v->second.kind, (unsigned long long)v->second.res, v->second.fmt,
-                     (unsigned)v->second.dim);
-            s += b;
-        }
+        if (v != g_viewAt.end() && (v->second.res || !FrameGenGuideCaptureEnabled()))
+            AppendPassView(s, k, v->second);
     }
     return s;
 }
@@ -1058,10 +1200,25 @@ void PassRecord(ID3D12GraphicsCommandList* self, A... a) {
         const D3D12_CPU_DESCRIPTOR_HANDLE* rt = std::get<1>(args);
         const D3D12_CPU_DESCRIPTOR_HANDLE* ds = std::get<3>(args);
         e.kind = 'R'; e.a = std::get<0>(args); e.b = rt && std::get<0>(args) ? rt->ptr : 0; e.c = std::get<2>(args); e.d = ds ? ds->ptr : 0;
+        if (rt && FrameGenGuideCaptureEnabled()) {
+            std::lock_guard<std::mutex> guard(g_descMtx);
+            for (UINT i = 0; i < e.a; ++i) {
+                const uint64_t handle = e.c ? rt->ptr + uint64_t(i) * g_targetInc : rt[i].ptr;
+                const auto found = g_targetAt.find(handle);
+                if (found != g_targetAt.end()) AppendPassView(e.s, i, found->second);
+            }
+        }
     } else if constexpr (Slot == 68) {   // BeginRenderPass
         const D3D12_RENDER_PASS_RENDER_TARGET_DESC* rt = std::get<1>(args);
         const D3D12_RENDER_PASS_DEPTH_STENCIL_DESC* ds = std::get<2>(args);
         e.kind = 'R'; e.a = std::get<0>(args); e.b = rt && std::get<0>(args) ? rt->cpuDescriptor.ptr : 0; e.d = ds ? ds->cpuDescriptor.ptr : 0;
+        if (rt && FrameGenGuideCaptureEnabled()) {
+            std::lock_guard<std::mutex> guard(g_descMtx);
+            for (UINT i = 0; i < e.a; ++i) {
+                const auto found = g_targetAt.find(rt[i].cpuDescriptor.ptr);
+                if (found != g_targetAt.end()) AppendPassView(e.s, i, found->second);
+            }
+        }
     } else if constexpr (Slot == 12 || Slot == 13) {
         e.kind = Slot == 12 ? 'D' : 'I'; e.a = std::get<0>(args); e.b = std::get<1>(args); e.c = std::get<2>(args);
     } else if constexpr (Slot == 14) {
@@ -1105,20 +1262,22 @@ void PassRecord(ID3D12GraphicsCommandList* self, A... a) {
         const UINT n = std::get<0>(args);
         const D3D12_RESOURCE_BARRIER* br = std::get<1>(args);
         e.kind = 'b'; e.a = n;
-        for (UINT i = 0; br && i < n && i < 16; ++i) {
+        for (UINT i = 0; br && i < n && (i < 16 || FrameGenGuideCaptureEnabled()); ++i) {
             char b[96];
             if (br[i].Type == D3D12_RESOURCE_BARRIER_TYPE_TRANSITION) {
                 const auto& transition = br[i].Transition;
                 snprintf(b, sizeof(b), "%llx:%x>%x/%x;", (unsigned long long)transition.pResource,
                          (unsigned)transition.StateBefore, (unsigned)transition.StateAfter, transition.Subresource);
-                if (ReconstructionCaptureEnabled() && g_passLog.load() == 2 &&
+                if ((ReconstructionCaptureEnabled() || FrameGenGuideCaptureEnabled()) && g_passLog.load() == 2 &&
                     (transition.Subresource == 0 || transition.Subresource == D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES)) {
                     const auto desc = transition.pResource->GetDesc();
                     if (desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D &&
-                        desc.Format == DXGI_FORMAT_R32G8X24_TYPELESS && desc.DepthOrArraySize == 1 &&
+                        (desc.Format == DXGI_FORMAT_R32G8X24_TYPELESS ||
+                         (FrameGenGuideCaptureEnabled() && IsMotionCandidateFormat(desc.Format))) &&
+                        desc.DepthOrArraySize == 1 &&
                         desc.MipLevels == 1 && desc.SampleDesc.Count == 1) {
                         e.depthTransitions.push_back({ComPtr<ID3D12Resource>(transition.pResource),
-                            transition.StateAfter, br[i].Flags != D3D12_RESOURCE_BARRIER_FLAG_NONE});
+                            transition.StateAfter, br[i].Flags != D3D12_RESOURCE_BARRIER_FLAG_NONE, transition.StateBefore});
                     }
                 }
             }
@@ -1644,7 +1803,11 @@ void InstallDeviceHooks(ID3D12Device* d) {
     g_skipShadowMap = Cfg().replaySkipShadowMap;
     if (Cfg().replayDepthCensus > 0.f || Cfg().replaySkipShadowMap || PassLogSeconds() > 0)
         HookSlot(d, 21, (void*)&HkCreateDsv, (void**)&g_origCreateDsv, "ID3D12Device::CreateDepthStencilView");
-    if (Cfg().replayCensus) {   // the descriptor-slot map (census): SRV/UAV forget a slot, copies carry it
+    if (FrameGenGuideCaptureEnabled()) {
+        g_targetInc = d->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
+        HookSlot(d, 20, (void*)&HkCreateRtv, (void**)&g_origCreateRtv, "ID3D12Device::CreateRenderTargetView");
+    }
+    if (Cfg().replayCensus || FrameGenGuideCaptureEnabled()) {
         HookSlot(d, 18, (void*)&HkCreateSrv, (void**)&g_origCreateSrv, "ID3D12Device::CreateShaderResourceView");
         HookSlot(d, 19, (void*)&HkCreateUav, (void**)&g_origCreateUav, "ID3D12Device::CreateUnorderedAccessView");
         HookSlot(d, 23, (void*)&HkCopyDescs, (void**)&g_origCopyDescs, "ID3D12Device::CopyDescriptors");
@@ -3197,7 +3360,7 @@ ID3D12CommandList* BenchGrabList(const Dx12Frame& f, const wchar_t* name, std::v
         g.pitch = footprint.Footprint.RowPitch;
         g.fmt = footprint.Footprint.Format;
         bytes = uint64_t(g.pitch) * g.h;
-        LOGI("[reconstruction] depth plane %ux%u pitch %u fmt %u", g.w, g.h, g.pitch, (unsigned)g.fmt);
+        LOGI("[reconstruction] %ls plane %ux%u pitch %u fmt %u", name, g.w, g.h, g.pitch, (unsigned)g.fmt);
     }
     std::wstring p = Cfg().iniPath;
     const size_t sl = p.find_last_of(L"\\/");
@@ -3382,15 +3545,17 @@ void DumpFrameConstants(const CensusViews& views, const M4& V, const M4& P, cons
 
 // The pass log's frame (see PassRecord): passlog.csv - the depth views known, then per submitted list its calls; and
 // passlog-cbv.bin - 'PLCB', count, then per constant view the tables named: GPU address, bytes, the bytes.
-void PassLogWrite(const Dx12Frame& frame) {
+std::vector<PassList> CollectPassLog(const Dx12Frame& frame) {
     std::vector<PassList> fr;
     {
         std::lock_guard<std::mutex> g(g_passMtx);
         fr.swap(g_passFrame);
         g_passOf.clear();
     }
-    if (ReconstructionCaptureEnabled()) {
+    if (ReconstructionCaptureEnabled() || FrameGenGuideCaptureEnabled()) {
         std::unordered_map<const void*, unsigned> draws;
+        std::unordered_map<const void*, unsigned> guideWrites;
+        std::vector<const void*> guideOrder;
         std::unordered_map<const void*, TracedDepthTransition> states;
         std::lock_guard<std::mutex> guard(g_dsvMtx);
         for (const auto& list : fr) {
@@ -3405,9 +3570,38 @@ void PassLogWrite(const Dx12Frame& frame) {
                 } else if (depth && (event.kind == 'D' || event.kind == 'I')) {
                     ++draws[depth];
                 }
-                for (const auto& transition : event.depthTransitions)
-                    states[transition.resource.Get()] = transition;
+                for (const auto& transition : event.depthTransitions) {
+                    const auto* resource = transition.resource.Get();
+                    states[resource] = transition;
+                    if (FrameGenGuideCaptureEnabled() &&
+                        (transition.before & (D3D12_RESOURCE_STATE_RENDER_TARGET |
+                                              D3D12_RESOURCE_STATE_UNORDERED_ACCESS))) {
+                        const auto desc = transition.resource->GetDesc();
+                        const bool full = desc.Width == frame.width && desc.Height == frame.height;
+                        const bool half = desc.Width == (frame.width + 1u) / 2 && desc.Height == (frame.height + 1u) / 2;
+                        if ((full || half) && IsMotionCandidateFormat(desc.Format)) {
+                            auto& writes = guideWrites[resource];
+                            if (writes++ == 0) guideOrder.push_back(resource);
+                        }
+                    }
+                }
             }
+        }
+        if (FrameGenGuideCaptureEnabled()) {
+            constexpr auto shaderRead = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE |
+                                        D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+            for (auto* resource : guideOrder) {
+                const auto& guide = states.at(resource);
+                const auto desc = guide.resource->GetDesc();
+                LOGI("[framegen] guide candidate %p format %u (%llux%u), %u writes, final state 0x%x, split %d",
+                     resource, (unsigned)desc.Format, (unsigned long long)desc.Width, desc.Height,
+                     guideWrites.at(resource), (unsigned)guide.after, guide.split);
+                if (!guide.split && (guide.after & shaderRead) && !(guide.after & ~shaderRead) &&
+                    g_frameGenGuideCandidates.size() < 4)
+                    g_frameGenGuideCandidates.push_back(guide);
+            }
+            LOGI("[framegen] %zu copyable motion candidates from %zu two-channel targets",
+                 g_frameGenGuideCandidates.size(), guideOrder.size());
         }
         unsigned best = 0;
         for (auto& [resource, state] : states) {
@@ -3419,6 +3613,10 @@ void PassLogWrite(const Dx12Frame& frame) {
              g_reconstructionDepth.resource.Get(), best, (unsigned)g_reconstructionDepth.after,
              g_reconstructionDepth.split);
     }
+    return fr;
+}
+
+void WritePassLog(const std::vector<PassList>& fr) {
     std::wstring dir = Cfg().iniPath;
     const size_t sl = dir.find_last_of(L"\\/");
     dir = sl == std::wstring::npos ? std::wstring() : dir.substr(0, sl + 1);
@@ -4086,11 +4284,15 @@ bool ReplayAtPresent(const Dx12Frame& f, bool submit = true, bool useFrameCamera
     ID3D12CommandList* patchList = nullptr;
     float eyeDelta[3] = {};   // the patch's offset this frame (for the census's second look)
     auto depthCapture = std::exchange(g_reconstructionDepth, {});
+    auto guideCandidates = std::exchange(g_frameGenGuideCandidates, {});
+    const bool guideAttempt = g_passLog.load() == kGuideReplayPending;
+    bool guidePairQueued = false;
     const int benchPhase = (!useFrameCamera && ReplayLevel() >= 3) ? BenchPhase() : -1;
     const int capStep = (!useFrameCamera && ReplayLevel() >= 3) ? BenchCaptureStep() : 0;
     if (ReplayLevel() >= 3) {
         // The GPU patch: no wait, no CPU reads - a compute pass ahead of the replay in the same submission.
-        if (replay && useFrameCamera && depthCapture.resource && !depthCapture.split) g_mcensusArm.store(true);
+        if (replay && useFrameCamera && depthCapture.resource && !depthCapture.split && !guideAttempt)
+            g_mcensusArm.store(true);
         std::vector<std::pair<uint64_t, uint32_t>> vas = TakeFrameViews();   // consumed every frame
         CamPatch c;
         bool haveCam = false;
@@ -4150,9 +4352,18 @@ bool ReplayAtPresent(const Dx12Frame& f, bool submit = true, bool useFrameCamera
             if (auto* list = BenchGrabList(f, L"reconstruction-left.ppm", grabs)) lists.push_back(list);
             if (auto* list = BenchGrabList(f, L"reconstruction-left-depth.bin", grabs, &depthCapture)) {
                 lists.push_back(list);
-                CompareGpuReconstruction(f, depthCapture, eyeDelta, grabs, lists);
+                if (!FrameGenGuideCaptureEnabled())
+                    CompareGpuReconstruction(f, depthCapture, eyeDelta, grabs, lists);
             }
         }
+        const auto captureGuides = [&](const wchar_t* eye) {
+            for (size_t i = 0; i < guideCandidates.size(); ++i) {
+                wchar_t name[64];
+                swprintf_s(name, L"framegen-%ls-guide-%zu.bin", eye, i);
+                if (auto* list = BenchGrabList(f, name, grabs, &guideCandidates[i])) lists.push_back(list);
+            }
+        };
+        if (useFrameCamera && patchList) captureGuides(L"left");
         if (capStep == 1 || capStep == 3 || capStep == 5)
             if (ID3D12CommandList* g = BenchGrabList(f, capStep == 1   ? L"cap-1-game.ppm"
                                                         : capStep == 3 ? L"cap-3-game-moved.ppm"
@@ -4185,8 +4396,15 @@ bool ReplayAtPresent(const Dx12Frame& f, bool submit = true, bool useFrameCamera
         if (patchList)
             if (ID3D12CommandList* t = GpuTimingTail(f.queue)) lists.push_back(t);
         if (showPost) lists.push_back(showPost);
-        if (capturePair)
+        if (capturePair) {
             if (auto* list = BenchGrabList(f, L"reconstruction-right.ppm", grabs)) lists.push_back(list);
+            if (FrameGenGuideCaptureEnabled())
+                if (auto* list = BenchGrabList(f, L"framegen-right-depth.bin", grabs, &depthCapture))
+                    lists.push_back(list);
+        }
+        if (useFrameCamera && patchList) captureGuides(L"right");
+        guidePairQueued = guideAttempt && capturePair && !guideCandidates.empty() &&
+                          grabs.size() == 4 + 2 * guideCandidates.size();
         if (capStep == 1)
             if (ID3D12CommandList* g = BenchGrabList(f, Cfg().replayTwice ? L"cap-2b-replay-again.ppm" : L"cap-2-replay.ppm", grabs))
                 lists.push_back(g);
@@ -4214,10 +4432,26 @@ bool ReplayAtPresent(const Dx12Frame& f, bool submit = true, bool useFrameCamera
     // The game's own signals for the frame go in behind the replay: its idea of "the GPU is done with that
     // frame" now includes the second run.
     { std::lock_guard<std::mutex> g(g_heldMtx); ReleaseHeldLocked(); }
-    std::lock_guard<std::mutex> g(g_poolMtx);
-    for (Shadow* s : batch) {
-        if (replay) { s->fence = g_replayFenceVal; g_inflight.push_back({s, g_replayFenceVal}); }
-        else ShadowDropUseLocked(s);
+    {
+        std::lock_guard<std::mutex> g(g_poolMtx);
+        for (Shadow* s : batch) {
+            if (replay) { s->fence = g_replayFenceVal; g_inflight.push_back({s, g_replayFenceVal}); }
+            else ShadowDropUseLocked(s);
+        }
+    }
+    if (guideAttempt) {
+        if (guidePairQueued || g_guideAttempts >= kGuideAttempts) {
+            WritePassLog(g_pendingGuideTrace);
+            LOGI("[framegen] guide capture %s after %u attempts",
+                 guidePairQueued ? "submitted for readback" : "did not get a complete stereo readback", g_guideAttempts);
+            g_passLog.store(3);
+        } else {
+            g_guideRetryAfter = GetTickCount64() + 1250;
+            LOGI("[framegen] guide attempt %u missed (replay %d, depth %d, candidates %zu); retrying",
+                 g_guideAttempts, replay, depthCapture.resource != nullptr, guideCandidates.size());
+            g_passLog.store(0);
+        }
+        g_pendingGuideTrace.clear();
     }
     return replay && patchList;
 }
@@ -4399,15 +4633,22 @@ void ReplayStereoOnPresent(const Dx12Frame& f) {
         const int st = g_passLog.load();
         if (!GameERPlayerActive()) s_active = 0;
         else if (!s_active) s_active = GetTickCount64();
-        if (st == 0 && s_active && GetTickCount64() - s_active > (ULONGLONG)PassLogSeconds() * 1000ull) {
+        if (st == 0 && s_active && GetTickCount64() >= g_guideRetryAfter &&
+            GetTickCount64() - s_active > (ULONGLONG)PassLogSeconds() * 1000ull) {
             g_passLog.store(1);   // lists reset from here on keep their calls
             LOGI("[passlog] armed");
         } else if (st == 1) {
             { std::lock_guard<std::mutex> g(g_passMtx); g_passFrame.clear(); }
             g_passLog.store(2);   // what the game submits until the next present is the frame logged
         } else if (st == 2) {
-            g_passLog.store(3);
-            PassLogWrite(f);
+            if (FrameGenGuideCaptureEnabled()) {
+                g_passLog.store(kGuideReplayPending);
+                ++g_guideAttempts;
+                g_pendingGuideTrace = CollectPassLog(f);
+            } else {
+                g_passLog.store(3);
+                WritePassLog(CollectPassLog(f));
+            }
         }
     }
     if (Cfg().replayDepthCensus > 0.f) {   // 120 frames of depth-target writes, once

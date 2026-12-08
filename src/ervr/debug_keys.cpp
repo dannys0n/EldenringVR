@@ -1,4 +1,5 @@
 #include "debug_keys.h"
+#include "amd_framegen_probe.h"
 #include "body_calibration.h"
 #include "frame_probe.h"
 #include "hud.h"
@@ -129,6 +130,10 @@ int   DebugKeysPass2FullFrame() { return g_fullFrame.load(std::memory_order_rela
 
 void DebugKeysTick() {
     if (!Cfg().debugKeys) return;
+
+    if (Pressed(VK_F9) && (GetAsyncKeyState(VK_CONTROL) & 0x8000) &&
+        (GetAsyncKeyState(VK_SHIFT) & 0x8000))
+        AmdFrameGenProbeToggle();
 
     if (Pressed(VK_NUMPAD1)) {
         // First press adopts the opposite of whatever the ini currently says, so the very
