@@ -1698,6 +1698,13 @@ void StereoFpsOverlayTick(double nowSeconds) {
     static double lastSample = 0.0;
     static uint64_t lastCount = 0, lastDesktop = 0;
     static char lastLabel[128]{};
+    static bool compact = false;
+    static bool shortcutDown = false;
+    const bool pressed = (GetAsyncKeyState(VK_F8) & 0x8000) &&
+                         (GetAsyncKeyState(VK_CONTROL) & 0x8000) &&
+                         (GetAsyncKeyState(VK_SHIFT) & 0x8000);
+    if (pressed && !shortcutDown) compact = !compact;
+    shortcutDown = pressed;
     const StereoMode mode = static_cast<StereoMode>(g_mode.load(std::memory_order_relaxed));
     if (!Cfg().vrShowFpsOverlay || (mode != StereoMode::Full && mode != StereoMode::Replay)) {
         if (lastSample > 0.0) {
@@ -1713,7 +1720,7 @@ void StereoFpsOverlayTick(double nowSeconds) {
         Pose placement;
         placement.pos = {0.29f, -0.15f, -0.85f};
         placement.valid = true;
-        OverlayPublishPose(OverlayHeadsetFps, true, placement, 0.27f, 0.126f);
+        OverlayPublishPose(OverlayHeadsetFps, true, placement, 0.27f, 0.153f);
     } else if (lastLabel[0] != 0) {
         OverlayPublishPose(OverlayHeadsetFps, false, {}, 0.f);
         lastLabel[0] = 0;
@@ -1740,7 +1747,8 @@ void StereoFpsOverlayTick(double nowSeconds) {
         HANDLE stream = CreateFileW(file.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
         if (stream != INVALID_HANDLE_VALUE) {
             char values[64];
-            const int length = std::snprintf(values, sizeof(values), "%.0f %.0f %.0f|%s\n", fps, desktopFps, hz, modeName);
+            const int length = std::snprintf(values, sizeof(values), "%.0f %.0f %.0f|%s|%s\n",
+                                             fps, desktopFps, hz, modeName, compact ? "COMPACT" : "FULL");
             DWORD written;
             if (length > 0 && length < sizeof(values)) WriteFile(stream, values, static_cast<DWORD>(length), &written, nullptr);
             CloseHandle(stream);
@@ -1749,7 +1757,7 @@ void StereoFpsOverlayTick(double nowSeconds) {
 
     if (!showHeadsetPanel) return;
     char asw[16] = "UNKNOWN";
-    if (tempSize > 0 && tempSize < MAX_PATH) {
+    if (!compact && tempSize > 0 && tempSize < MAX_PATH) {
         const std::wstring sample = std::wstring(temp) + L"ERVR-ASW-" + std::to_wstring(GetCurrentProcessId()) + L".txt";
         HANDLE stream = CreateFileW(sample.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
                                     nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
@@ -1776,27 +1784,30 @@ void StereoFpsOverlayTick(double nowSeconds) {
         }
     }
     char label[128];
-    if (hz > 0.f) std::snprintf(label, sizeof(label), "%.0f FPS / %.0f HZ|ASW LAST ACTIVE: %s|%.0f DESKTOP PRESENTS/S|MODE: %s", fps, hz, asw, desktopFps, modeName);
+    if (compact) std::snprintf(label, sizeof(label), "%.0f FPS", fps);
+    else if (hz > 0.f) std::snprintf(label, sizeof(label), "%.0f FPS / %.0f HZ|ASW LAST ACTIVE: %s|%.0f DESKTOP PRESENTS/S|MODE: %s", fps, hz, asw, desktopFps, modeName);
     else std::snprintf(label, sizeof(label), "%.0f FPS / -- HZ|ASW LAST ACTIVE: %s|%.0f DESKTOP PRESENTS/S|MODE: %s", fps, asw, desktopFps, modeName);
     if (std::strcmp(lastLabel, label) == 0) return;
     std::strcpy(lastLabel, label);
     static Canvas canvas;
     static std::vector<uint32_t> pixels;
     CanvasInit();
-    canvas.Reset(256, 120);
-    canvas.Rect(0, 0, 256, 120, Col(0x101015, 0.82f));
-    const std::string_view readout(label);
-    const size_t split = readout.find('|');
-    const auto headset = readout.substr(0, split);
-    const size_t endAsw = readout.find('|', split + 1);
-    const auto status = readout.substr(split + 1, endAsw - split - 1);
-    const size_t endMonitor = readout.find('|', endAsw + 1);
-    const auto monitor = readout.substr(endAsw + 1, endMonitor - endAsw - 1);
-    const auto test = readout.substr(endMonitor + 1);
-    CanvasText(canvas, headset, 128, 25, TextFit(headset, 22.f, 232.f), Col(0xFFFFFF, 1.f));
-    CanvasText(canvas, status, 128, 50, TextFit(status, 17.f, 232.f), Col(0xDDDDDD, 1.f));
-    CanvasText(canvas, monitor, 128, 74, TextFit(monitor, 17.f, 232.f), Col(0xDDDDDD, 1.f));
-    CanvasText(canvas, test, 128, 100, TextFit(test, 19.f, 232.f), Col(0xFFFFFF, 1.f));
+    // Keep the same swapchain when toggling. The bottom of the compact texture is transparent.
+    canvas.Reset(256, 144);
+    canvas.Rect(0, 0, 256, compact ? 64 : 144, Col(0x101015, 0.82f));
+    constexpr std::string_view shortcut = "CTRL+SHIFT+F8  TOGGLE FPS VIEW";
+    CanvasText(canvas, shortcut, 128, 15, TextFit(shortcut, 14.f, 232.f), Col(0xDDDDDD, 1.f));
+    std::string_view lines(label);
+    int y = 43;
+    while (!lines.empty()) {
+        const size_t next = lines.find('|');
+        const auto line = lines.substr(0, next);
+        const float size = y == 43 ? 22.f : 17.f;
+        CanvasText(canvas, line, 128, y, TextFit(line, size, 232.f), Col(0xFFFFFF, 1.f));
+        if (next == std::string_view::npos) break;
+        lines.remove_prefix(next + 1);
+        y += 26;
+    }
     canvas.EncodeSrgb(pixels, 1.f);
     OverlayPublishImage(OverlayHeadsetFps, canvas.w, canvas.h, pixels);
 }
