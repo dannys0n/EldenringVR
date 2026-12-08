@@ -68,8 +68,12 @@ struct BlitParams {
     // Alpha::Dual only: the same image captured over a white clear. Must match `src` in
     // size and format, and is assumed to be in the same resource state.
     ID3D12Resource* src2 = nullptr;
+    // Optional reverse-Z depth plane, already in pixel shader resource state.
+    // For parallel cameras, target UV = source UV + shift * (depth - farDepth).
+    ID3D12Resource* warpDepth = nullptr;
+    float warpShiftX = 0.f, warpShiftY = 0.f, warpFarDepth = 0.f;
     bool  Identity() const {
-        return !linearizeSrc && alphaMode == Alpha::Opaque && alphaScale == 1.f && !src2 &&
+        return !linearizeSrc && alphaMode == Alpha::Opaque && alphaScale == 1.f && !src2 && !warpDepth &&
                !blendOver && !blackOutsideSource &&
                uvScaleX == 1.f && uvScaleY == 1.f && uvOffsetX == 0.f && uvOffsetY == 0.f;
     }

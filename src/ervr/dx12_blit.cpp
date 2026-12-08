@@ -64,7 +64,7 @@ const char kHLSL[] =
     "Texture2D gTex : register(t0);\n"
     "Texture2D gTexW : register(t1);\n"     // Alpha::Dual: the same UI captured over white
     "SamplerState gSmp : register(s0);\n"
-    "cbuffer Params : register(b0) { float4 gUv; uint gLinearize; uint gAlphaMode; float gAlphaScale; uint gBlackOutsideSource; };\n"
+    "cbuffer Params : register(b0) { float4 gUv; uint gLinearize; uint gAlphaMode; float gAlphaScale; uint gBlackOutsideSource; float2 gWarpShift; float gWarpFarDepth; uint gWarpEnabled; };\n"
     "struct VSOut { float4 pos : SV_Position; float2 uv : TEXCOORD0; };\n"
     "VSOut VSMain(uint id : SV_VertexID) {\n"
     "  VSOut o; float2 t = float2((id << 1) & 2, id & 2);\n"
@@ -73,9 +73,26 @@ const char kHLSL[] =
     "  float3 lo = c / 12.92;\n"
     "  float3 hi = pow(max(c + 0.055, 1e-5) / 1.055, 2.4);\n"
     "  return lerp(hi, lo, step(c, 0.04045)); }\n"
+    // Invert the source-to-target displacement by refining the source UV. Reject
+    // mismatches at silhouettes and keep unwarped color for sky and uncovered pixels.
+    "float2 WarpSource(float2 target) {\n"
+    "  uint width, height; gTexW.GetDimensions(width, height);\n"
+    "  float2 size = float2(width, height);\n"
+    "  float2 source = target, best = target; float bestZ = 0;\n"
+    "  [unroll] for (int n = 0; n < 5; ++n) {\n"
+    "    if (any(source < 0) || any(source >= 1)) break;\n"
+    "    float z = gTexW.Load(int3(int2(source * size), 0)).r;\n"
+    "    if (!(z > 0 && z <= 1)) break;\n"
+    "    float2 shift = gWarpShift * (z - gWarpFarDepth);\n"
+    "    if (all(abs((source + shift - target) * size) <= 1) && z > bestZ) { best = source; bestZ = z; }\n"
+    "    source = target - shift;\n"
+    "  }\n"
+    "  return best;\n"
+    "}\n"
     "float4 PSMain(VSOut i) : SV_Target {\n"
     "  float2 uv = i.uv * gUv.xy + gUv.zw;\n"
     "  if (gBlackOutsideSource != 0 && (any(uv < 0) || any(uv > 1))) return float4(0, 0, 0, 1);\n"
+    "  if (gWarpEnabled != 0) uv = WarpSource(uv);\n"
     "  float4 c = gTex.Sample(gSmp, uv);\n"
     // Dual: recover coverage from the pair of captures BEFORE anything else touches
     // the colour. B = s*a over black, W = s*a + (1-a) over white, so W - B is exactly
@@ -107,7 +124,14 @@ const char kHLSL[] =
     "  if (gAlphaMode != 0) { a *= gAlphaScale; c.rgb *= gAlphaScale; }\n"
     "  return float4(c.rgb, a); }\n";
 
-struct RootConsts { float uv[4]; uint32_t linearize; uint32_t alphaMode; float alphaScale; uint32_t blackOutsideSource; };
+struct RootConsts {
+    float uv[4];
+    uint32_t linearize, alphaMode;
+    float alphaScale;
+    uint32_t blackOutsideSource;
+    float warpShift[2], warpFarDepth;
+    uint32_t warpEnabled;
+};
 
 } // namespace
 
@@ -210,7 +234,7 @@ bool Dx12Blitter::EnsureShaderRoot() {
     param[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
     param[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
     param[1].Constants.ShaderRegister = 0;
-    param[1].Constants.Num32BitValues = 8;
+    param[1].Constants.Num32BitValues = sizeof(RootConsts) / sizeof(uint32_t);
     D3D12_STATIC_SAMPLER_DESC samp{};
     samp.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
     samp.AddressU = samp.AddressV = samp.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
@@ -371,7 +395,12 @@ bool Dx12Blitter::ShaderBlit(ID3D12Resource* src, D3D12_RESOURCE_STATES srcState
     // second source it simply aliases the first.
     D3D12_CPU_DESCRIPTOR_HANDLE srvCpu2 = srvCpu;
     srvCpu2.ptr += srvStride_;
-    dev_->CreateShaderResourceView(params.src2 ? params.src2 : stage, &srv, srvCpu2);
+    if (params.warpDepth) {
+        srv.Format = DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS;
+        dev_->CreateShaderResourceView(params.warpDepth, &srv, srvCpu2);
+    } else {
+        dev_->CreateShaderResourceView(params.src2 ? params.src2 : stage, &srv, srvCpu2);
+    }
 
     D3D12_RENDER_TARGET_VIEW_DESC rtvDesc{};
     rtvDesc.Format = rtvFmt;
@@ -408,7 +437,11 @@ bool Dx12Blitter::ShaderBlit(ID3D12Resource* src, D3D12_RESOURCE_STATES srcState
     rc.alphaMode = (uint32_t)params.alphaMode;
     rc.alphaScale = params.alphaScale;
     rc.blackOutsideSource = params.blackOutsideSource ? 1u : 0u;
-    l->SetGraphicsRoot32BitConstants(1, 8, &rc, 0);
+    rc.warpShift[0] = params.warpShiftX;
+    rc.warpShift[1] = params.warpShiftY;
+    rc.warpFarDepth = params.warpFarDepth;
+    rc.warpEnabled = params.warpDepth ? 1u : 0u;
+    l->SetGraphicsRoot32BitConstants(1, sizeof(RootConsts) / sizeof(uint32_t), &rc, 0);
     l->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     l->DrawInstanced(3, 1, 0, 0);
 

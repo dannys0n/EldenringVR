@@ -1,4 +1,4 @@
-#include "stereo.h"
+﻿#include "stereo.h"
 #include "debug_keys.h"
 #include "dx12_blit.h"
 #include "frame_probe.h"
@@ -1408,12 +1408,25 @@ void ReplayPresentAsync(IVRBackend* vr, const Dx12Frame& f, const BlitParams& bp
         return;
     }
     const double replayStart = NowMs();
-    const bool replayed = ReplayStereoSubmitSecondEye(f);
-    if (!replayed) g_replayDropped.fetch_add(1, std::memory_order_relaxed);   // right = left this once
-    const double rightStart = NowMs();
     StereoEyeReport right = rep;
     right.eye = 1;
-    BlitEyeFromReport(vr, f, bp, right, true, &rightTiming);
+    BlitParams warp = bp;
+    const bool wantsReconstruction = ReplayStereoPrepareReconstructedEye(f, rep.fovY, warp);
+    const bool reconstructed = wantsReconstruction && BlitEyeFromReport(vr, f, warp, right, true, &rightTiming);
+    if (reconstructed) ReplayStereoPresentEnd(f); // retire the captured lists and release the game's signals
+    else if (!ReplayStereoSubmitSecondEye(f)) g_replayDropped.fetch_add(1, std::memory_order_relaxed);
+    const double rightStart = reconstructed ? replayStart : NowMs();
+    if (!reconstructed) BlitEyeFromReport(vr, f, bp, right, true, &rightTiming);
+    static unsigned warped = 0, replayed = 0;
+    static double lastWarpLog = 0;
+    if (reconstructed) ++warped;
+    else ++replayed;
+    if (NowMs() - lastWarpLog >= 5000) {
+        if (Cfg().replayReconstructionLive)
+            LOGI("[reconstruction] 5 s: %u warped right eyes, %u real replays", warped, replayed);
+        warped = replayed = 0;
+        lastWarpLog = NowMs();
+    }
     const double publishStart = NowMs();
     const bool didStereo = g_async.held[0] && g_async.held[1];
     double lockMs = 0, releaseMs = 0, hudMs = 0, overlayMs = 0, queueMs = 0;

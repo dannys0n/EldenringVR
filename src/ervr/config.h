@@ -981,6 +981,7 @@ struct Config {
     // against its presents, 25 s after the player is in the world. Read at launch.
     bool  replayCensus = false;
     int replayPassLogSeconds = 0;
+    bool replayReconstructionLive = false; // skip the right-eye replay when depth is verified
     // Single-frame stereo by replay (replay_stereo.h), in development: 1 = every game command list is recorded
     // again into a shadow list and the frame's shadows are executed a second time before the present, camera
     // unchanged (the mechanism test: the second run must reproduce the frame). Read at launch.

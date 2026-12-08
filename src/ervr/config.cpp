@@ -586,6 +586,7 @@ void Config::Load(const std::wstring& path) {
     profileSample     = GetB(ini, L"Experimental", L"ProfileSample", profileSample);
     replayCensus      = GetB(ini, L"Experimental", L"ReplayCensus", replayCensus);
     replayPassLogSeconds = GetI(ini, L"Experimental", L"ReplayPassLogSeconds", replayPassLogSeconds);
+    replayReconstructionLive = GetB(ini, L"Experimental", L"ReplayReconstructionLive", false);
     replayStereo      = GetI(ini, L"Experimental", L"ReplayStereo", replayStereo);
     replayEyeOffset   = GetF(ini, L"Experimental", L"ReplayEyeOffset", replayEyeOffset);
     replayMatrixCensus = GetF(ini, L"Experimental", L"ReplayMatrixCensus", replayMatrixCensus);

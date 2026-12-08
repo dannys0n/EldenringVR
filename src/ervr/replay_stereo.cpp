@@ -1,10 +1,12 @@
-#include "replay_stereo.h"
+﻿#include "replay_stereo.h"
+#include "dx12_blit.h"
 #include "config.h"
 #include "game_er.h"
 #include "stereo.h"
 #include "log.h"
 #include <windows.h>
 #include <d3d12.h>
+#include <wrl/client.h>
 #include <MinHook.h>
 #include <immintrin.h>
 #include <d3dcompiler.h>
@@ -23,6 +25,7 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
+#include <utility>
 
 namespace ervr {
 namespace {
@@ -319,13 +322,17 @@ void NoteOtherQueue(ID3D12CommandQueue* q) {
 }
 
 void PassSubmitted(UINT n, ID3D12CommandList* const* lists);   // pass log (bench), below
+void SubmitReconstructionDepth(UINT n, ID3D12CommandList* const* lists);
 
 void STDMETHODCALLTYPE HkExec(ID3D12CommandQueue* q, UINT n, ID3D12CommandList* const* lists) {
     if (n && lists && lists[0] && !g_listHooked.load(std::memory_order_relaxed)) HookListVt(lists[0]);
     if (n && lists) {
         if (q == g_gameQueue.load(std::memory_order_relaxed)) {
             TraceNote(t_inErvrPresent ? 'e' : 'E', 0, n);
-            if (!t_inErvrPresent) PassSubmitted(n, lists);
+            if (!t_inErvrPresent) {
+                PassSubmitted(n, lists);
+                SubmitReconstructionDepth(n, lists);
+            }
             ShadowSubmitted(n, lists);
             if (!t_inErvrPresent) g_cbvAtLastExec.store(g_frameCbvN.load(std::memory_order_relaxed), std::memory_order_relaxed);
         } else {
@@ -888,7 +895,74 @@ void DumpDepthCensus(long frames) {
 // first slots ([Experimental] ReplayCensus keeps the slot map), root views and constants, barriers, copies, markers.
 // Written to passlog.csv (+ passlog-cbv.bin: every constant view it names, raw) next to the ini; the shader dump
 // (reshade_addon.cpp, ERVR_SHADER_DUMP) says which shaders each pipeline runs and what each root parameter binds.
-struct PassEv { char kind; uint64_t a, b, c, d; std::string s; };
+using Microsoft::WRL::ComPtr;
+struct TracedDepthTransition {
+    ComPtr<ID3D12Resource> resource;
+    D3D12_RESOURCE_STATES after;
+    bool split;
+};
+struct PassEv {
+    char kind;
+    uint64_t a, b, c, d;
+    std::string s;
+    std::vector<TracedDepthTransition> depthTransitions;
+};
+bool ReconstructionCaptureEnabled() {
+    static const bool enabled = GetPrivateProfileIntW(L"Experimental", L"ReplayReconstructionCapture",
+                                                     0, Cfg().iniPath.c_str()) != 0;
+    return enabled;
+}
+TracedDepthTransition g_reconstructionDepth{};
+
+// Only the resource picked by the one-shot geometry capture is tracked. Commands
+// are folded in queue submission order, and each present consumes fresh evidence.
+struct ReconstructionDepthState {
+    D3D12_RESOURCE_STATES after{};
+    bool wrote = false;
+    bool split = false;
+};
+std::atomic<ID3D12Resource*> g_trackedDepth{nullptr};
+std::mutex g_reconstructionMutex;
+std::unordered_map<ID3D12CommandList*, ReconstructionDepthState> g_depthByList;
+ReconstructionDepthState g_submittedDepth{};
+constexpr auto kReconstructionReadState = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE |
+                                         D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+
+void ResetReconstructionList(ID3D12CommandList* list) {
+    if (!g_trackedDepth.load(std::memory_order_relaxed)) return;
+    std::lock_guard<std::mutex> guard(g_reconstructionMutex);
+    g_depthByList.erase(list);
+}
+
+void RecordReconstructionDepth(ID3D12CommandList* list, UINT count, const D3D12_RESOURCE_BARRIER* barriers) {
+    auto* depth = g_trackedDepth.load(std::memory_order_acquire);
+    if (!depth || t_inErvrPresent) return;
+    for (UINT i = 0; i < count; ++i) {
+        const auto& barrier = barriers[i];
+        if (barrier.Type != D3D12_RESOURCE_BARRIER_TYPE_TRANSITION ||
+            barrier.Transition.pResource != depth ||
+            (barrier.Transition.Subresource != 0 && barrier.Transition.Subresource != D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES))
+            continue;
+        std::lock_guard<std::mutex> guard(g_reconstructionMutex);
+        if (g_trackedDepth.load(std::memory_order_relaxed) != depth) return;
+        auto& state = g_depthByList[list];
+        state.wrote |= barrier.Transition.StateBefore == D3D12_RESOURCE_STATE_DEPTH_WRITE;
+        state.split |= barrier.Flags != D3D12_RESOURCE_BARRIER_FLAG_NONE;
+        state.after = barrier.Transition.StateAfter;
+    }
+}
+
+void SubmitReconstructionDepth(UINT count, ID3D12CommandList* const* lists) {
+    if (!g_trackedDepth.load(std::memory_order_relaxed)) return;
+    std::lock_guard<std::mutex> guard(g_reconstructionMutex);
+    for (UINT i = 0; i < count; ++i) {
+        auto found = g_depthByList.find(static_cast<ID3D12GraphicsCommandList*>(lists[i]));
+        if (found == g_depthByList.end()) continue;
+        g_submittedDepth.wrote |= found->second.wrote;
+        g_submittedDepth.split |= found->second.split;
+        g_submittedDepth.after = found->second.after;
+    }
+}
 std::atomic<int> g_passLog{0};   // 0 off; 1 lists reset from here keep their calls; 2 the frame's submissions collected; 3 done
 std::mutex g_passMtx;
 std::unordered_map<ID3D12GraphicsCommandList*, std::vector<PassEv>> g_passOf;   // game list -> its calls since its reset
@@ -1033,9 +1107,21 @@ void PassRecord(ID3D12GraphicsCommandList* self, A... a) {
         e.kind = 'b'; e.a = n;
         for (UINT i = 0; br && i < n && i < 16; ++i) {
             char b[96];
-            if (br[i].Type == D3D12_RESOURCE_BARRIER_TYPE_TRANSITION)
-                snprintf(b, sizeof(b), "%llx:%x>%x/%x;", (unsigned long long)br[i].Transition.pResource,
-                         (unsigned)br[i].Transition.StateBefore, (unsigned)br[i].Transition.StateAfter, br[i].Transition.Subresource);
+            if (br[i].Type == D3D12_RESOURCE_BARRIER_TYPE_TRANSITION) {
+                const auto& transition = br[i].Transition;
+                snprintf(b, sizeof(b), "%llx:%x>%x/%x;", (unsigned long long)transition.pResource,
+                         (unsigned)transition.StateBefore, (unsigned)transition.StateAfter, transition.Subresource);
+                if (ReconstructionCaptureEnabled() && g_passLog.load() == 2 &&
+                    (transition.Subresource == 0 || transition.Subresource == D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES)) {
+                    const auto desc = transition.pResource->GetDesc();
+                    if (desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D &&
+                        desc.Format == DXGI_FORMAT_R32G8X24_TYPELESS && desc.DepthOrArraySize == 1 &&
+                        desc.MipLevels == 1 && desc.SampleDesc.Count == 1) {
+                        e.depthTransitions.push_back({ComPtr<ID3D12Resource>(transition.pResource),
+                            transition.StateAfter, br[i].Flags != D3D12_RESOURCE_BARRIER_FLAG_NONE});
+                    }
+                }
+            }
             else if (br[i].Type == D3D12_RESOURCE_BARRIER_TYPE_UAV)
                 snprintf(b, sizeof(b), "%llx:uav;", (unsigned long long)br[i].UAV.pResource);
             else
@@ -1282,6 +1368,7 @@ struct LH<Slot, R (STDMETHODCALLTYPE C::*)(A...)> {
     static R STDMETHODCALLTYPE Detour(ID3D12GraphicsCommandList* self, A... a) {
         if constexpr (Slot == 10) {   // Reset: the game's first, then a fresh shadow
             const R r = orig(self, a...);
+            if (SUCCEEDED(r)) ResetReconstructionList(self);
             if (g_shadowOn.load(std::memory_order_relaxed)) ShadowBegin(self, std::get<1>(std::tuple<A...>(a...)));
             if (PassLogRecording()) {
                 PassListReset(self);
@@ -1326,10 +1413,10 @@ struct LH<Slot, R (STDMETHODCALLTYPE C::*)(A...)> {
                 if (ID3D12GraphicsCommandList* sh = ShadowOf(self)) orig(sh, a...);   // the same command, recorded again
             if (PassLogRecording()) PassRecord<Slot>(self, a...);
             if constexpr (Slot == 26) {   // ResourceBarrier: where the per-eye volumes are left
-                if (g_volResN.load(std::memory_order_relaxed)) {
-                    const auto args = std::tuple<A...>(a...);
+                const auto args = std::tuple<A...>(a...);
+                RecordReconstructionDepth(self, std::get<0>(args), std::get<1>(args));
+                if (g_volResN.load(std::memory_order_relaxed))
                     NoteVolBarriers(self, std::get<0>(args), std::get<1>(args));
-                }
             }
             if constexpr (Slot == 15) {   // CopyBufferRegion: constants staged in the ring for a GPU-only buffer
                 if (!t_inErvrPresent) {
@@ -3087,21 +3174,38 @@ struct BenchGrab {
     uint32_t w = 0, h = 0, pitch = 0;
     DXGI_FORMAT fmt = DXGI_FORMAT_UNKNOWN;
     std::wstring path;
+    ComPtr<ID3D12Resource> depthSource;
+    ComPtr<ID3D12Resource> warpOutput;
 };
 
-ID3D12CommandList* BenchGrabList(const Dx12Frame& f, const wchar_t* name, std::vector<BenchGrab>& out) {
-    if (!f.device || !f.backBuffer) return nullptr;
+ID3D12CommandList* BenchGrabList(const Dx12Frame& f, const wchar_t* name, std::vector<BenchGrab>& out,
+                               const TracedDepthTransition* depth = nullptr) {
+    auto* source = depth ? depth->resource.Get() : f.backBuffer;
+    if (!f.device || !source) return nullptr;
     BenchGrab g;
-    const D3D12_RESOURCE_DESC sd = f.backBuffer->GetDesc();
+    if (depth) g.depthSource = depth->resource;
+    const D3D12_RESOURCE_DESC sd = source->GetDesc();
     g.w = (uint32_t)sd.Width; g.h = sd.Height; g.fmt = sd.Format;
     g.pitch = (g.w * 4 + 255) & ~255u;
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint{};
+    footprint.Footprint = {g.fmt, g.w, g.h, 1, g.pitch};
+    uint64_t bytes = uint64_t(g.pitch) * g.h;
+    if (depth) {
+        UINT rows = 0;
+        f.device->GetCopyableFootprints(&sd, 0, 1, 0, &footprint, &rows, nullptr, &bytes);
+        if (rows != g.h || bytes == UINT64_MAX) return nullptr;
+        g.pitch = footprint.Footprint.RowPitch;
+        g.fmt = footprint.Footprint.Format;
+        bytes = uint64_t(g.pitch) * g.h;
+        LOGI("[reconstruction] depth plane %ux%u pitch %u fmt %u", g.w, g.h, g.pitch, (unsigned)g.fmt);
+    }
     std::wstring p = Cfg().iniPath;
     const size_t sl = p.find_last_of(L"\\/");
     g.path = (sl == std::wstring::npos ? std::wstring() : p.substr(0, sl + 1)) + name;
     D3D12_HEAP_PROPERTIES hp{D3D12_HEAP_TYPE_READBACK};
     D3D12_RESOURCE_DESC rd{};
     rd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-    rd.Width = (uint64_t)g.pitch * g.h; rd.Height = 1; rd.DepthOrArraySize = 1; rd.MipLevels = 1;
+    rd.Width = bytes; rd.Height = 1; rd.DepthOrArraySize = 1; rd.MipLevels = 1;
     rd.SampleDesc.Count = 1; rd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
     if (FAILED(f.device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
                                                  IID_PPV_ARGS(&g.rb))) ||
@@ -3115,15 +3219,15 @@ ID3D12CommandList* BenchGrabList(const Dx12Frame& f, const wchar_t* name, std::v
     }
     D3D12_RESOURCE_BARRIER b{};
     b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-    b.Transition = {f.backBuffer, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_PRESENT,
-                    D3D12_RESOURCE_STATE_COPY_SOURCE};
+    b.Transition = {source, depth ? 0u : D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                    depth ? depth->after : D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_SOURCE};
     g.list->ResourceBarrier(1, &b);
     D3D12_TEXTURE_COPY_LOCATION dst{};
     dst.pResource = g.rb;
     dst.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
-    dst.PlacedFootprint.Footprint = {g.fmt, g.w, g.h, 1, g.pitch};
+    dst.PlacedFootprint = footprint;
     D3D12_TEXTURE_COPY_LOCATION src{};
-    src.pResource = f.backBuffer;
+    src.pResource = source;
     src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
     src.SubresourceIndex = 0;
     g.list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
@@ -3156,7 +3260,12 @@ void BenchGrabWrite(std::vector<BenchGrab> grabs, uint64_t fenceVal) {
             bool ok = false;
             if (done && SUCCEEDED(g.rb->Map(0, &rr, &mem)) && mem) {
                 HANDLE fh = CreateFileW(g.path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-                if (fh != INVALID_HANDLE_VALUE) {
+                if (fh != INVALID_HANDLE_VALUE && g.depthSource) {
+                    DWORD written = 0;
+                    const DWORD size = g.h * g.pitch;
+                    ok = WriteFile(fh, mem, size, &written, nullptr) && written == size;
+                    CloseHandle(fh);
+                } else if (fh != INVALID_HANDLE_VALUE) {
                     char hdr[64];
                     const int hl = snprintf(hdr, sizeof hdr, "P6\n%u %u\n255\n", g.w, g.h);
                     DWORD wr = 0;
@@ -3273,12 +3382,42 @@ void DumpFrameConstants(const CensusViews& views, const M4& V, const M4& P, cons
 
 // The pass log's frame (see PassRecord): passlog.csv - the depth views known, then per submitted list its calls; and
 // passlog-cbv.bin - 'PLCB', count, then per constant view the tables named: GPU address, bytes, the bytes.
-void PassLogWrite() {
+void PassLogWrite(const Dx12Frame& frame) {
     std::vector<PassList> fr;
     {
         std::lock_guard<std::mutex> g(g_passMtx);
         fr.swap(g_passFrame);
         g_passOf.clear();
+    }
+    if (ReconstructionCaptureEnabled()) {
+        std::unordered_map<const void*, unsigned> draws;
+        std::unordered_map<const void*, TracedDepthTransition> states;
+        std::lock_guard<std::mutex> guard(g_dsvMtx);
+        for (const auto& list : fr) {
+            const void* depth = nullptr;
+            for (const auto& event : list.ev) {
+                if (event.kind == 'R') {
+                    depth = nullptr;
+                    const auto view = g_dsvAt.find(event.d);
+                    if (event.a >= 4 && view != g_dsvAt.end() && view->second.w == frame.width &&
+                        view->second.h == frame.height && view->second.resFmt == DXGI_FORMAT_R32G8X24_TYPELESS)
+                        depth = view->second.res;
+                } else if (depth && (event.kind == 'D' || event.kind == 'I')) {
+                    ++draws[depth];
+                }
+                for (const auto& transition : event.depthTransitions)
+                    states[transition.resource.Get()] = transition;
+            }
+        }
+        unsigned best = 0;
+        for (auto& [resource, state] : states) {
+            if (draws[resource] <= best) continue;
+            best = draws[resource];
+            g_reconstructionDepth = std::move(state);
+        }
+        LOGI("[reconstruction] scene depth candidate %p, %u geometry draws, state 0x%x, split %d",
+             g_reconstructionDepth.resource.Get(), best, (unsigned)g_reconstructionDepth.after,
+             g_reconstructionDepth.split);
     }
     std::wstring dir = Cfg().iniPath;
     const size_t sl = dir.find_last_of(L"\\/");
@@ -3849,6 +3988,82 @@ bool FrameCamPatch(CamPatch& c) {
     return true;
 }
 
+// The selected resource stays alive for the test. A replacement/resolution change
+// falls back until a fresh calibration rather than sampling the old resource.
+ComPtr<ID3D12Resource> g_liveReconstructionDepth;
+M4 g_liveProjection{};
+float g_calibrationFov = 0.f;
+float g_reconstructionPresentFov = 0.f;
+ReconstructionDepthState g_presentDepth{};
+
+bool SetReconstructionWarp(const M4& projection, const float shift[3],
+                           ID3D12Resource* depth, BlitParams& params) {
+    const auto& p = projection.m;
+    if (!(p[2][3] > 0.001f && std::fabs(p[3][2] - 1.f) < 1e-5f &&
+          std::fabs(p[3][3]) < 1e-5f && std::fabs(shift[2]) < 0.001f)) return false;
+    params.warpDepth = depth;
+    params.warpShiftX = 0.5f * p[0][0] * shift[0] / p[2][3];
+    params.warpShiftY = -0.5f * p[1][1] * shift[1] / p[2][3];
+    params.warpFarDepth = p[2][2];
+    return true;
+}
+
+// The measured replay translates the camera along its horizontal axis and keeps
+// its projection. Refuse other projections until the general projective warp is supported.
+void CompareGpuReconstruction(const Dx12Frame& frame, const TracedDepthTransition& depth,
+                              const float eyeDelta[3], std::vector<BenchGrab>& grabs,
+                              std::vector<ID3D12CommandList*>& lists) {
+    if (!g_mcSave.pending || !depth.resource) return;
+    const auto depthDesc = depth.resource->GetDesc();
+    if (depthDesc.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) return;
+    const auto colorDesc = frame.backBuffer->GetDesc();
+    if (depthDesc.Width != colorDesc.Width || depthDesc.Height != colorDesc.Height) return;
+
+    const auto& v = g_mcSave.V.m;
+    float shift[3]{};
+    for (int row = 0; row < 3; ++row)
+        for (int col = 0; col < 3; ++col) shift[row] -= v[row][col] * eyeDelta[col];
+    BlitParams params;
+    if (!SetReconstructionWarp(g_mcSave.P, shift, depth.resource.Get(), params)) {
+        LOGI("[reconstruction] GPU comparison skipped: camera is not a parallel perspective pair");
+        return;
+    }
+
+    D3D12_HEAP_PROPERTIES heap{};
+    heap.Type = D3D12_HEAP_TYPE_DEFAULT;
+    auto outputDesc = colorDesc;
+    outputDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    outputDesc.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+    ComPtr<ID3D12Resource> output;
+    if (FAILED(frame.device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &outputDesc,
+                  D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(output.GetAddressOf())))) {
+        LOGW("[reconstruction] GPU comparison output allocation failed");
+        return;
+    }
+
+    Dx12Frame warped = frame;
+    warped.backBuffer = output.Get();
+    auto* readback = BenchGrabList(warped, L"reconstruction-gpu-right.ppm", grabs);
+    if (!readback) return;
+    grabs.back().warpOutput = output;
+    if (g_reconstructionPresentFov > 0.01f) {
+        g_liveReconstructionDepth = depth.resource;
+        g_liveProjection = g_mcSave.P;
+        g_calibrationFov = g_reconstructionPresentFov;
+        std::lock_guard<std::mutex> guard(g_reconstructionMutex);
+        g_depthByList.clear();
+        g_submittedDepth = {};
+        g_trackedDepth.store(depth.resource.Get(), std::memory_order_release);
+        LOGI("[reconstruction] live depth calibrated at %.4f radians", g_calibrationFov);
+    }
+    static Dx12Blitter blitter;
+    const bool dispatched = blitter.Ensure(frame.device) &&
+        blitter.Copy(frame.queue, frame.backBuffer, D3D12_RESOURCE_STATE_PRESENT,
+                     output.Get(), D3D12_RESOURCE_STATE_COMMON, params);
+    if (dispatched) lists.push_back(readback);
+    LOGI("[reconstruction] GPU comparison %s", dispatched ? "queued" : "could not dispatch");
+}
+
 // Present thread, inside the present event: everything the game submitted for the frame being presented has
 // been submitted (its GPU work lands ~3 ms before the present that shows it). `submit`: replay the frame as
 // the second eye (else its shadows are dropped). `useFrameCamera`: the stereo mode's real second eye; the
@@ -3870,10 +4085,12 @@ bool ReplayAtPresent(const Dx12Frame& f, bool submit = true, bool useFrameCamera
                   ReplayLevel() > 0;
     ID3D12CommandList* patchList = nullptr;
     float eyeDelta[3] = {};   // the patch's offset this frame (for the census's second look)
+    auto depthCapture = std::exchange(g_reconstructionDepth, {});
     const int benchPhase = (!useFrameCamera && ReplayLevel() >= 3) ? BenchPhase() : -1;
     const int capStep = (!useFrameCamera && ReplayLevel() >= 3) ? BenchCaptureStep() : 0;
     if (ReplayLevel() >= 3) {
         // The GPU patch: no wait, no CPU reads - a compute pass ahead of the replay in the same submission.
+        if (replay && useFrameCamera && depthCapture.resource && !depthCapture.split) g_mcensusArm.store(true);
         std::vector<std::pair<uint64_t, uint32_t>> vas = TakeFrameViews();   // consumed every frame
         CamPatch c;
         bool haveCam = false;
@@ -3924,6 +4141,18 @@ bool ReplayAtPresent(const Dx12Frame& f, bool submit = true, bool useFrameCamera
             if (!showPost) showPre = nullptr;   // never one without the other: the copy's states pair up
         }
         std::vector<BenchGrab> grabs;   // bench capture: the game's frame ahead of the replay, the replay's behind it
+        constexpr auto shaderRead = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+        const bool capturePair = useFrameCamera && patchList && depthCapture.resource &&
+                                 !depthCapture.split && depthCapture.after == shaderRead;
+        if (capturePair) {
+            LOGI("[reconstruction] capturing one replay pair; target camera translation %.8g %.8g %.8g",
+                 eyeDelta[0], eyeDelta[1], eyeDelta[2]);
+            if (auto* list = BenchGrabList(f, L"reconstruction-left.ppm", grabs)) lists.push_back(list);
+            if (auto* list = BenchGrabList(f, L"reconstruction-left-depth.bin", grabs, &depthCapture)) {
+                lists.push_back(list);
+                CompareGpuReconstruction(f, depthCapture, eyeDelta, grabs, lists);
+            }
+        }
         if (capStep == 1 || capStep == 3 || capStep == 5)
             if (ID3D12CommandList* g = BenchGrabList(f, capStep == 1   ? L"cap-1-game.ppm"
                                                         : capStep == 3 ? L"cap-3-game-moved.ppm"
@@ -3956,6 +4185,8 @@ bool ReplayAtPresent(const Dx12Frame& f, bool submit = true, bool useFrameCamera
         if (patchList)
             if (ID3D12CommandList* t = GpuTimingTail(f.queue)) lists.push_back(t);
         if (showPost) lists.push_back(showPost);
+        if (capturePair)
+            if (auto* list = BenchGrabList(f, L"reconstruction-right.ppm", grabs)) lists.push_back(list);
         if (capStep == 1)
             if (ID3D12CommandList* g = BenchGrabList(f, Cfg().replayTwice ? L"cap-2b-replay-again.ppm" : L"cap-2-replay.ppm", grabs))
                 lists.push_back(g);
@@ -4116,6 +4347,10 @@ void ReplayStats() {
 }  // namespace
 
 void ReplayStereoOnPresent(const Dx12Frame& f) {
+    if (g_trackedDepth.load(std::memory_order_relaxed)) {
+        std::lock_guard<std::mutex> guard(g_reconstructionMutex);
+        g_presentDepth = std::exchange(g_submittedDepth, {});
+    }
     static bool s_installed = false;
     if (!s_installed) {
         s_installed = true;
@@ -4172,7 +4407,7 @@ void ReplayStereoOnPresent(const Dx12Frame& f) {
             g_passLog.store(2);   // what the game submits until the next present is the frame logged
         } else if (st == 2) {
             g_passLog.store(3);
-            PassLogWrite();
+            PassLogWrite(f);
         }
     }
     if (Cfg().replayDepthCensus > 0.f) {   // 120 frames of depth-target writes, once
@@ -4265,6 +4500,25 @@ bool ReplayStereoCanSubmit() {
 }
 
 const char* ReplayStereoBlocker() { return kBlockerText[g_blocker]; }
+
+bool ReplayStereoPrepareReconstructedEye(const Dx12Frame& f, float fov, BlitParams& params) {
+    g_reconstructionPresentFov = fov;
+    if (!Cfg().replayReconstructionLive || !g_liveReconstructionDepth ||
+        !g_presentDepth.wrote || g_presentDepth.split || g_presentDepth.after != kReconstructionReadState ||
+        std::fabs(fov - g_calibrationFov) > 0.001f) return false;
+    const auto desc = g_liveReconstructionDepth->GetDesc();
+    if (desc.Width != f.width || desc.Height != f.height) return false;
+    CamPatch camera{};
+    if (!FrameCamPatch(camera)) return false;
+    float shift[3]{};
+    for (int i = 0; i < 3; ++i) {
+        const float delta = camera.pr[i] - camera.p[i];
+        shift[0] -= camera.r[i] * delta;
+        shift[1] -= camera.u[i] * delta;
+        shift[2] -= camera.f[i] * delta;
+    }
+    return SetReconstructionWarp(g_liveProjection, shift, g_liveReconstructionDepth.Get(), params);
+}
 
 bool ReplayStereoSubmitSecondEye(const Dx12Frame& f) {
     if (!g_presentPending) return false;

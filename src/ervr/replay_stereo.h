@@ -1,4 +1,4 @@
-#pragma once
+﻿#pragma once
 // Single-frame stereo by GPU replay (work in progress).
 //
 // The engine runs ONE frame per headset frame, for the left eye. Its recorded D3D12 command
@@ -35,6 +35,10 @@ const char* ReplayStereoBlocker();
 // Inside the present, after the first eye's blit: the GPU camera patch and the frame's replay go on the
 // queue (the second eye lands in the back buffer). True when they did; false = no second eye this frame.
 bool ReplayStereoSubmitSecondEye(const Dx12Frame& f);
+struct BlitParams;
+// Called once per present with a matching left-eye report. Returns parameters
+// for the right-eye blit only when this frame's depth is ready and validated.
+bool ReplayStereoPrepareReconstructedEye(const Dx12Frame& f, float fov, BlitParams& params);
 // End of the present event: if the stereo layer did not replay this frame, its shadows are dropped and the
 // game's held fence signals released.
 void ReplayStereoPresentEnd(const Dx12Frame& f);
