@@ -8,6 +8,9 @@ using System.Windows.Forms;
 internal sealed class FpsWindow : Form
 {
     private readonly Label readout = new Label();
+    private readonly Label shortcut = new Label();
+    private const int FullHeight = 168;
+    private const int CompactHeight = 60;
     private readonly Timer timer = new Timer();
     private readonly MetaAswMonitor asw = new MetaAswMonitor();
     private const string Waiting = "Waiting for ERVR stereo frames...";
@@ -20,7 +23,7 @@ internal sealed class FpsWindow : Form
         TopMost = true;
         FormBorderStyle = FormBorderStyle.FixedToolWindow;
         StartPosition = FormStartPosition.Manual;
-        ClientSize = new Size(370, 145);
+        ClientSize = new Size(370, FullHeight);
         Rectangle area = Screen.PrimaryScreen.WorkingArea;
         Location = new Point(area.Right - Width - 20, area.Top + 35);
         BackColor = Color.FromArgb(22, 22, 26);
@@ -29,7 +32,14 @@ internal sealed class FpsWindow : Form
         readout.Font = new Font("Segoe UI", 11);
         readout.ForeColor = Color.WhiteSmoke;
         readout.Text = Waiting;
+        shortcut.Dock = DockStyle.Top;
+        shortcut.Height = 27;
+        shortcut.Padding = new Padding(12, 7, 8, 0);
+        shortcut.Font = new Font("Segoe UI", 9);
+        shortcut.ForeColor = Color.WhiteSmoke;
+        shortcut.Text = "Ctrl+Shift+F8  Toggle FPS view";
         Controls.Add(readout);
+        Controls.Add(shortcut);
         timer.Interval = 750;
         timer.Tick += delegate { RefreshReading(); };
         timer.Start();
@@ -49,13 +59,23 @@ internal sealed class FpsWindow : Form
                 try
                 {
                     Match data = Regex.Match(File.ReadAllText(path),
-                        @"\A(\d+) (\d+) (\d+)(?:\|([^\r\n|]+))?(?:\|(\d+) (?:\d+ )?([A-Z]+))?\s*\z");
+                        @"\A(\d+) (\d+) (\d+)(?:\|([^\r\n|]+))?(?:\|(FULL|COMPACT))?(?:\|(\d+) (?:\d+ )?([A-Z]+))?\s*\z");
                     if (!data.Success)
                         continue;
 
                     string panel = data.Groups[3].Value == "0" ? "\u2014" : data.Groups[3].Value;
                     asw.SetGame(game.Id);
-                    readout.Text = data.Groups[1].Value + " FPS / " + panel + " Hz" +
+                    bool compact = data.Groups[5].Value == "COMPACT";
+                    int height = compact ? CompactHeight : FullHeight;
+                    if (ClientSize.Height != height)
+                        ClientSize = new Size(ClientSize.Width, height);
+                    string fps = data.Groups[1].Value + " FPS";
+                    if (compact)
+                    {
+                        readout.Text = fps;
+                        return;
+                    }
+                    readout.Text = fps + " / " + panel + " Hz" +
                         "\r\nLink ASW last active: " + MetaAswMonitor.ReadStatus(game.Id) +
                         "\r\nDesktop: " + data.Groups[2].Value + " presents/s" +
                         "\r\nMode: " + (data.Groups[4].Success ? data.Groups[4].Value : "Unavailable") +
@@ -74,12 +94,12 @@ internal sealed class FpsWindow : Form
 
     private static string AmdStatus(Match data)
     {
-        if (!data.Groups[6].Success)
+        if (!data.Groups[7].Success)
             return "Unavailable";
-        string state = data.Groups[6].Value;
+        string state = data.Groups[7].Value;
         if (state == "SINGLEFRAME")
             return "Waiting for Single-frame";
-        return state + "   " + data.Groups[5].Value + " generated/s";
+        return state + "   " + data.Groups[6].Value + " generated/s";
     }
 
     protected override void Dispose(bool disposing)

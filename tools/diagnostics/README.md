@@ -12,6 +12,10 @@ executable while testing ERVR.
 .\build\diagnostics\ERVRFpsMonitor.exe
 ```
 
+Press Ctrl+Shift+F8 during ERVR to switch both displays between full diagnostics
+and a compact view showing fresh stereo FPS. The shortcut stays at the top of
+both views.
+
 The headset and desktop readouts show the rate of fresh stereo pairs, panel
 refresh, desktop presents, and the last local time at which Meta ASW was observed
 for the active game process. The desktop monitor supplies the ASW timestamp to
