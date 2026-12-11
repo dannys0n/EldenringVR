@@ -75,7 +75,7 @@ jobs:
             -replace '\{\{ZIP\}\}',    '${{ steps.package.outputs.name }}.zip' `
             -replace '\{\{REPO\}\}',   '${{ github.repository }}' `
             | Set-Content release-notes.md -Encoding utf8
-          if ('${{ steps.provenance.outcome }}' != 'success') {
+          if ('${{ steps.provenance.outcome }}' -ne 'success') {
             $notes = Get-Content release-notes.md -Raw
             $notes = $notes -replace '(?m) Verify its provenance with .*\r?$', ''
             $notes.TrimEnd() + "`n`nGitHub provenance attestation was unavailable for this build. Verify the ZIP against the SHA-256 above." |
