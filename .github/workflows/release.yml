@@ -9,6 +9,10 @@ on:
       tag:
         description: "Tag to build (must already exist)"
         required: true
+      allow_checksum_only:
+        description: "Publish with SHA-256 if provenance attestation fails"
+        type: boolean
+        default: false
 
 permissions:
   contents: write        # create the release
@@ -36,13 +40,16 @@ jobs:
       # Body haptics play as the bHaptics Developer Portal app in the two ERVR_BHAPTICS_ secrets; a build
       # without them loads bhaptics_library.dll and plays nothing (CMakeLists.txt).
       - name: Configure
-        run: cmake -S . -B build -A x64
+        run: cmake -S . -B build -A x64 -DERVR_BUILD_REGRESSION_TESTS=ON
         env:
           ERVR_BHAPTICS_APP_ID: ${{ secrets.ERVR_BHAPTICS_APP_ID }}
           ERVR_BHAPTICS_API_KEY: ${{ secrets.ERVR_BHAPTICS_API_KEY }}
 
       - name: Build
         run: cmake --build build --config Release
+
+      - name: Run regression tests
+        run: ctest --test-dir build -C Release --output-on-failure --no-tests=error
 
       - name: Assemble package
         id: package
@@ -54,6 +61,8 @@ jobs:
       # Cryptographic proof these binaries were built by this workflow from this commit.
       # Users can verify with:  gh attestation verify ERVR-vX.Y.Z.zip --repo <owner>/<repo>
       - name: Attest build provenance
+        id: provenance
+        continue-on-error: ${{ github.event_name == 'workflow_dispatch' && inputs.allow_checksum_only }}
         uses: actions/attest-build-provenance@v2
         with:
           subject-path: ${{ steps.package.outputs.zip }}
@@ -66,6 +75,12 @@ jobs:
             -replace '\{\{ZIP\}\}',    '${{ steps.package.outputs.name }}.zip' `
             -replace '\{\{REPO\}\}',   '${{ github.repository }}' `
             | Set-Content release-notes.md -Encoding utf8
+          if ('${{ steps.provenance.outcome }}' != 'success') {
+            $notes = Get-Content release-notes.md -Raw
+            $notes = $notes -replace '(?m) Verify its provenance with .*\r?$', ''
+            $notes.TrimEnd() + "`n`nGitHub provenance attestation was unavailable for this build. Verify the ZIP against the SHA-256 above." |
+              Set-Content release-notes.md -Encoding utf8
+          }
           Get-Content release-notes.md
 
       - name: Publish release
