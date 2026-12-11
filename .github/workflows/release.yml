@@ -62,10 +62,23 @@ jobs:
       # Users can verify with:  gh attestation verify ERVR-vX.Y.Z.zip --repo <owner>/<repo>
       - name: Attest build provenance
         id: provenance
-        continue-on-error: ${{ github.event_name == 'workflow_dispatch' && inputs.allow_checksum_only }}
+        continue-on-error: true
         uses: actions/attest-build-provenance@v2
         with:
           subject-path: ${{ steps.package.outputs.zip }}
+
+      - name: Require provenance unless checksum-only publication was authorized
+        shell: pwsh
+        env:
+          PROVENANCE_OUTCOME: ${{ steps.provenance.outcome }}
+          ALLOW_CHECKSUM_ONLY: ${{ github.event.inputs.allow_checksum_only }}
+        run: |
+          if ($env:PROVENANCE_OUTCOME -eq 'success') { exit 0 }
+          if ($env:GITHUB_EVENT_NAME -eq 'workflow_dispatch' -and $env:ALLOW_CHECKSUM_ONLY -eq 'true') {
+            Write-Warning "Provenance attestation unavailable. Using the authorized checksum-only fallback."
+          } else {
+            throw "Provenance attestation failed. This release requires a signed attestation."
+          }
 
       - name: Write release notes
         shell: pwsh
