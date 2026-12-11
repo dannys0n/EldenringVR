@@ -260,7 +260,7 @@ inline std::string sha256Hex(std::string text) {
 }
 } // namespace detail
 
-// The release in GitHub's answer to /repos/IlyaMez/EldenringVR/releases/latest; nullopt, with `error` saying why,
+// The release in GitHub's answer to the configured repository's /releases/latest endpoint; nullopt, with `error` saying why,
 // when it lacks the player zip or that zip's SHA-256. The SHA-256 is the asset's digest (GitHub's own), else the
 // one the release notes print (`SHA256  <hex>`, .github/release-notes-template.md).
 inline std::optional<Release> parseRelease(std::string_view answer, std::string& error) {

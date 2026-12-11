@@ -26,7 +26,7 @@ inline constexpr const char* kRepoUrl = "https://github.com/IlyaMez/EldenringVR"
 inline constexpr const char* kIssuesUrl = "https://github.com/IlyaMez/EldenringVR/issues";
 // The Discord server ERVR shares with Spidy: release news, help (#ervr-help) and clips (the README's invite).
 inline constexpr const char* kDiscordUrl = "https://discord.gg/x27ZXDpdNt";
-inline constexpr const char* kReleasesUrl = "https://github.com/IlyaMez/EldenringVR/releases";
+inline constexpr const char* kReleasesUrl = "https://github.com/dannys0n/EldenringVR/releases";
 inline constexpr const char* kKofiUrl = "https://ko-fi.com/ilyamezerowsky";
 inline constexpr const char* kCoopUrl = "https://www.nexusmods.com/eldenring/mods/510";
 inline constexpr const wchar_t* kSteamAppId = L"1245620";

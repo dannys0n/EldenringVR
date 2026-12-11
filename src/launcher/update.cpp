@@ -16,7 +16,7 @@ namespace fs = std::filesystem;
 namespace launcher {
 namespace {
 
-constexpr wchar_t kLatestUrl[] = L"https://api.github.com/repos/IlyaMez/EldenringVR/releases/latest";
+constexpr wchar_t kLatestUrl[] = L"https://api.github.com/repos/dannys0n/EldenringVR/releases/latest";
 // Where an update works in the launcher's folder: the download, the new files, and the old files they replaced (the
 // running launcher among them). The next start clears it.
 constexpr wchar_t kWorkFolder[] = L".ervr-update";
